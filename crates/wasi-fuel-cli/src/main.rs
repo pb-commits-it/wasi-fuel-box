@@ -96,7 +96,7 @@ enum Cmd {
         #[arg(long)]
         trust_precompiled: bool,
     },
-    /// Execute all 10 hostile escape and DoS `.wasm` probes and verify containment.
+    /// Execute all 15 hostile escape and DoS `.wasm` probes and verify containment.
     AdversarialCheck {
         #[arg(long)]
         json: bool,

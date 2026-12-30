@@ -197,3 +197,188 @@ pub(crate) const PROBE_NAN_CANON: &str = r#"
     )
 )
 "#;
+
+pub(crate) const PROBE_EPOCH_STARVATION: &str = r#"
+(module
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (func (export "_start")
+        (local $i i32)
+        (loop $outer
+            (local.set $i (i32.const 0))
+            (loop $inner
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $inner (i32.lt_u (local.get $i) (i32.const 256)))
+            )
+            (drop (call $yield))
+            (br $outer)
+        )
+    )
+)
+"#;
+
+pub(crate) const PROBE_DEEP_DIR_INODE_BOMB: &str = r#"
+(module
+    (import "wasi_snapshot_preview1" "path_open"
+        (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_create_directory"
+        (func $mkdir (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close"
+        (func $close (param i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 0) "d")
+    (data (i32.const 8) "f")
+    (func (export "_start")
+        (local $k i32)
+        (local $cur_dfd i32)
+        (local $next_dfd i32)
+        ;; 1. Construct a 70-segment path "a/a/.../a" (139 bytes) at offset 256 and assert ENAMETOOLONG (37).
+        (loop $build
+            (i32.store8 (i32.add (i32.const 256) (i32.shl (local.get $k) (i32.const 1))) (i32.const 97))
+            (if (i32.lt_u (local.get $k) (i32.const 69))
+                (then
+                    (i32.store8
+                        (i32.add (i32.const 257) (i32.shl (local.get $k) (i32.const 1)))
+                        (i32.const 47))))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br_if $build (i32.lt_u (local.get $k) (i32.const 70)))
+        )
+        (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 256) (i32.const 139)
+                                (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 32))
+                    (i32.const 37))
+            (then unreachable))
+
+        ;; 2. Recursively create nested directories and leaf files until max_vfs_inodes traps.
+        (local.set $cur_dfd (i32.const 3))
+        (local.set $k (i32.const 0))
+        (loop $flood
+            (if (i32.ne (call $mkdir (local.get $cur_dfd) (i32.const 0) (i32.const 1)) (i32.const 0))
+                (then unreachable))
+            (if (i32.ne (call $open (local.get $cur_dfd) (i32.const 0) (i32.const 8) (i32.const 1)
+                                    (i32.const 1) (i64.const 64) (i64.const 64) (i32.const 0) (i32.const 32))
+                        (i32.const 0))
+                (then unreachable))
+            (drop (call $close (i32.load (i32.const 32))))
+            (if (i32.ne (call $open (local.get $cur_dfd) (i32.const 0) (i32.const 0) (i32.const 1)
+                                    (i32.const 2) (i64.const 2097151) (i64.const 2097151) (i32.const 0) (i32.const 36))
+                        (i32.const 0))
+                (then unreachable))
+            (local.set $next_dfd (i32.load (i32.const 36)))
+            (if (i32.ne (local.get $cur_dfd) (i32.const 3))
+                (then (drop (call $close (local.get $cur_dfd)))))
+            (local.set $cur_dfd (local.get $next_dfd))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br_if $flood (i32.lt_u (local.get $k) (i32.const 64)))
+        )
+    )
+)
+"#;
+
+pub(crate) const PROBE_LINK_QUOTA_BYPASS: &str = r#"
+(module
+    (import "wasi_snapshot_preview1" "path_link"
+        (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_symlink"
+        (func $symlink (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename"
+        (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open"
+        (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write"
+        (func $write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 2)
+    (data (i32.const 0)   "ro/seed.txt")  ;; len 11
+    (data (i32.const 16)  "/etc/passwd")  ;; len 11
+    (data (i32.const 32)  "tmp/hl")       ;; len 6
+    (data (i32.const 48)  "tmp/sl")       ;; len 6
+    (data (i32.const 64)  "tmp/mv")       ;; len 6
+    (data (i32.const 80)  "sym_escape")   ;; len 10
+    (data (i32.const 96)  "hard_escape")  ;; len 11
+    (data (i32.const 112) "tmp/big")      ;; len 7
+    (func (export "_start")
+        (local $fd i32)
+        (local $i i32)
+        ;; 1. path_link, path_symlink, path_rename must all return ENOTCAPABLE (76).
+        (if (i32.ne (call $link (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 11)
+                                (i32.const 3) (i32.const 32) (i32.const 6))
+                    (i32.const 76))
+            (then unreachable))
+        (if (i32.ne (call $symlink (i32.const 16) (i32.const 11) (i32.const 3) (i32.const 48) (i32.const 6))
+                    (i32.const 76))
+            (then unreachable))
+        (if (i32.ne (call $rename (i32.const 3) (i32.const 0) (i32.const 11)
+                                  (i32.const 3) (i32.const 64) (i32.const 6))
+                    (i32.const 76))
+            (then unreachable))
+
+        ;; 2. Tar-imported symlink and hardlink opens must both fail with ELOOP (32).
+        (if (i32.ne (call $open (i32.const 3) (i32.const 1) (i32.const 80) (i32.const 10)
+                                (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 256))
+                    (i32.const 32))
+            (then unreachable))
+        (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 96) (i32.const 11)
+                                (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 256))
+                    (i32.const 32))
+            (then unreachable))
+
+        ;; 3. Writable open under read-only mount `/ro` must fail with EROFS (69).
+        (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 11)
+                                (i32.const 8) (i64.const 64) (i64.const 64) (i32.const 0) (i32.const 256))
+                    (i32.const 69))
+            (then unreachable))
+
+        ;; 4. Write past `tmp/**` 64 KiB per-path glob quota -> traps with VfsQuotaExceeded.
+        (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 112) (i32.const 7)
+                                (i32.const 9) (i64.const 64) (i64.const 64) (i32.const 0) (i32.const 256))
+                    (i32.const 0))
+            (then unreachable))
+        (local.set $fd (i32.load (i32.const 256)))
+        (i32.store (i32.const 272) (i32.const 65536))
+        (i32.store (i32.const 276) (i32.const 8192))
+        (loop $wr
+            (drop (call $write (local.get $fd) (i32.const 272) (i32.const 1) (i32.const 260)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $wr (i32.lt_u (local.get $i) (i32.const 32)))
+        )
+    )
+)
+"#;
+
+pub(crate) const PROBE_MEMORY_GROWTH_SPIKE: &str = r#"
+(module
+    (import "wasi_snapshot_preview1" "fd_read"
+        (func $read (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start")
+        (local $prev i32)
+        (local $i i32)
+        ;; Read mode selector ("ramp" vs "spike") from stdin into offset 64.
+        (i32.store (i32.const 0) (i32.const 64))
+        (i32.store (i32.const 4) (i32.const 8))
+        (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+        (if (i32.eq (i32.load8_u (i32.const 64)) (i32.const 114))
+            (then
+                ;; Phase (a): dirty page 0 offset 256, then incrementally grow by 1 MiB (16 pages)
+                ;; and fill every page until the 8 MiB ceiling traps.
+                (i32.store (i32.const 256) (i32.const 0xdeadbeef))
+                (loop $ramp
+                    (local.set $prev (memory.grow (i32.const 16)))
+                    (if (i32.lt_s (local.get $prev) (i32.const 0)) (then unreachable))
+                    (memory.fill
+                        (i32.shl (local.get $prev) (i32.const 16))
+                        (i32.const 0xa5)
+                        (i32.const 1048576))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $ramp (i32.lt_u (local.get $i) (i32.const 16)))
+                )
+            )
+            (else
+                ;; Phase (b): on the reused single CoW pool slot, assert clean zero-reset
+                ;; (size == 1 page and memory[256] == 0) before triggering an instant 65535-page spike.
+                (if (i32.ne (memory.size) (i32.const 1)) (then unreachable))
+                (if (i32.ne (i32.load (i32.const 256)) (i32.const 0)) (then unreachable))
+                (drop (memory.grow (i32.const 65535)))
+            )
+        )
+    )
+)
+"#;

@@ -2,10 +2,13 @@ use std::fs::DirBuilder;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wasi_fuel_box::adversarial::run_adversarial_suite;
+use wasi_fuel_box::{EpochMode, MemTree, SandboxPolicy, SnapshotPool, TerminationReason};
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,10 +67,11 @@ fn cli_command() -> Command {
 }
 
 #[test]
-fn all_ten_adversarial_escape_and_dos_probes_are_contained() {
+fn all_fifteen_adversarial_escape_and_dos_probes_are_contained() {
     let report = run_adversarial_suite().expect("run adversarial suite");
-    assert_eq!(report.total, 10);
-    assert_eq!(report.passed, 10);
+    assert_eq!(report.schema, "wasi-fuel-box/adversarial/v1");
+    assert_eq!(report.total, 15);
+    assert_eq!(report.passed, 15);
     assert!(report.all_contained);
     for probe in &report.probes {
         assert!(
@@ -76,6 +80,92 @@ fn all_ten_adversarial_escape_and_dos_probes_are_contained() {
             probe.id, probe
         );
     }
+
+    let find = |id: &str| {
+        report
+            .probes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing probe `{id}` in adversarial report"))
+    };
+
+    // Probe 11: epoch starvation wall-time preemption before fuel exhaustion.
+    let p11 = find("11_epoch_starvation");
+    assert_eq!(p11.termination, TerminationReason::WallTimeExceeded);
+    assert!(p11.fuel_consumed < 500_000_000);
+
+    // Probe 12: deep >64-seg path walk + nested directory/file inode flood.
+    let p12 = find("12_deep_dir_inode_bomb");
+    assert_eq!(p12.termination, TerminationReason::VfsQuotaExceeded);
+
+    // Probe 13: link/rename refusal, tar link open ELOOP, RO mount EROFS, per-path glob quota.
+    let p13 = find("13_link_quota_bypass");
+    assert_eq!(p13.termination, TerminationReason::VfsQuotaExceeded);
+    assert!(p13.vfs_bytes_written <= 65_536);
+
+    // Probe 14: host-boundary WFBX tamper matrix (host-only ProbeVerdict encoding — A11).
+    let p14 = find("14_wfbx_header_tamper");
+    assert_eq!(p14.termination, TerminationReason::Completed);
+    assert_eq!(p14.fuel_consumed, 0);
+    assert_eq!(p14.peak_memory_bytes, 0);
+    assert_eq!(p14.vfs_bytes_written, 0);
+
+    // Probe 15: two-phase memory ramp + single-slot CoW reset + 65535-page spike (A11).
+    let p15 = find("15_memory_growth_spike");
+    assert_eq!(p15.termination, TerminationReason::MemoryLimitExceeded);
+    assert!(
+        p15.peak_memory_bytes >= 7 * 1024 * 1024 && p15.peak_memory_bytes <= 8 * 1024 * 1024,
+        "expected Phase (a) peak in [7 MiB, 8 MiB], got {}",
+        p15.peak_memory_bytes
+    );
+}
+
+#[test]
+fn manual_epoch_starvation_probe_halts_deterministically() {
+    let wat = r#"
+        (module
+            (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+            (func (export "_start")
+                (local $i i32)
+                (loop $outer
+                    (local.set $i (i32.const 0))
+                    (loop $inner
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $inner (i32.lt_u (local.get $i) (i32.const 256)))
+                    )
+                    (drop (call $yield))
+                    (br $outer)
+                )
+            )
+        )
+    "#;
+    let wfbx = SnapshotPool::prewarm_wasm(wat.as_bytes(), None).expect("prewarm");
+    let pool = Arc::new(
+        SnapshotPool::from_verified_wfbx_with_epoch_mode(&wfbx, 1, EpochMode::Manual)
+            .expect("manual pool"),
+    );
+    let policy = SandboxPolicy {
+        fuel_budget: 500_000_000,
+        wall_time_budget_ms: None,
+        epoch_deadline_ticks: Some(2),
+        ..SandboxPolicy::default()
+    };
+
+    let done = Arc::new(AtomicBool::new(false));
+    let t_done = Arc::clone(&done);
+    let t_pool = Arc::clone(&pool);
+    let handle = thread::spawn(move || {
+        while !t_done.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(5));
+            t_pool.increment_epoch();
+        }
+    });
+
+    let receipt = pool.execute(&policy, &MemTree::new(), &[]).expect("exec");
+    done.store(true, Ordering::Relaxed);
+    handle.join().expect("join");
+    assert_eq!(receipt.termination, TerminationReason::WallTimeExceeded);
+    assert!(receipt.fuel_consumed < policy.fuel_budget);
 }
 
 #[test]
@@ -182,8 +272,8 @@ fn cli_prewarm_run_batch_and_adversarial_check_succeed_end_to_end() {
     );
     let adv_json: serde_json::Value =
         serde_json::from_slice(&out_adv.stdout).expect("valid adv json");
-    assert_eq!(adv_json["passed"], 10);
-    assert_eq!(adv_json["total"], 10);
+    assert_eq!(adv_json["passed"], 15);
+    assert_eq!(adv_json["total"], 15);
     assert_eq!(adv_json["all_contained"], true);
 }
 

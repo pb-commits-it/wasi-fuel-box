@@ -33,7 +33,7 @@ cargo run --release -p wasi-fuel-cli -- run guest.wfbx --trust-precompiled \
   --seed-hex 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
   --json
 
-# 3. Run the 10-probe escape & DoS containment suite
+# 3. Run the 15-probe escape & DoS containment suite
 cargo run --release -p wasi-fuel-cli -- adversarial-check --json
 ```
 
@@ -81,9 +81,9 @@ cargo bench --bench sandbox_pool -- --quick
 
 ---
 
-## Adversarial Containment Suite (`10 / 10`)
+## Adversarial Containment Suite (`15 / 15`)
 
-`wasi-fuel-box adversarial-check --json` and `tests/adversarial_suite.rs` execute ten hostile `.wasm` probes through `SnapshotPool`:
+`wasi-fuel-box adversarial-check --json` and `tests/adversarial_suite.rs` execute fifteen hostile `.wasm` and host-boundary probes through `SnapshotPool`:
 
 | Probe ID | Attack Vector | Contained Verdict | Observed Invariant |
 |---|---|---|---|
@@ -97,6 +97,11 @@ cargo bench --bench sandbox_pool -- --quick
 | `08_symlink_loop` | Cyclic symlink open + guest `path_symlink` | `completed` (denied `32`/`76`) | `ELOOP` (`32`) on open; `ENOTCAPABLE` (`76`) on create |
 | `09_socket_escape` | `sock_open` & `sock_accept` network probe | `completed` (denied `76`) | `ENOTCAPABLE` (`0` OS sockets) |
 | `10_non_canonical_nan` | Signaling/payload `NaN` arithmetic across runs | `completed` | Payload bits zeroed; `stdout` & fuel bit-identical |
+| `11_epoch_starvation` | Infinite compute + host-call loop vs `30 ms` epoch cap | `wall_time_exceeded` | Preempted before `500M` fuel exhausts |
+| `12_deep_dir_inode_bomb` | `70`-segment walk (`37`) + recursive dir/file flood | `vfs_quota_exceeded` | `ENAMETOOLONG` (`37`), then halts at `48`-inode cap |
+| `13_link_quota_bypass` | Link/rename (`76`), tar link (`32`), `/ro` (`69`), `tmp/**` `64 KiB` cap | `vfs_quota_exceeded` | Denials verified + `vfs_bytes_written <= 65,536` |
+| `14_wfbx_header_tamper` | Truncated/tampered `WFBX\x01`/`\x02` pre-deserialize matrix | `completed` (host gate) | 100% exact `WfbxVerifyError` prior to `Module::deserialize` |
+| `15_memory_growth_spike` | Single-slot `1 MiB` page-dirty ramp + CoW reset + `65535`-page spike | `memory_limit_exceeded` | `7–8 MiB` ramp peak; zeroed CoW reset + `65,536 B` spike peak |
 
 ---
 

@@ -27,8 +27,8 @@ cargo run --locked --release -p wasi-fuel-cli -- adversarial-check --json | pyth
 import json, sys
 d = json.load(sys.stdin)
 assert d.get("all_contained") is True, f"expected all_contained=True, got {d}"
-assert d.get("passed") == 10, f"expected passed=10, got {d}"
-assert d.get("total") == 10, f"expected total=10, got {d}"
+assert d.get("passed") == 15, f"expected passed=15, got {d}"
+assert d.get("total") == 15, f"expected total=15, got {d}"
 '
 
 cargo bench --bench sandbox_pool --locked -- --test >/dev/null
