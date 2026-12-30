@@ -5,11 +5,11 @@ use std::sync::atomic::AtomicU64;
 
 use sha2::{Digest, Sha256};
 
-use crate::determinism::{ERRNO_BADF, ERRNO_NOTCAPABLE};
+use crate::determinism::{ERRNO_BADF, ERRNO_INVAL, ERRNO_NOTCAPABLE};
 use crate::memvfs::{
-    MemNode, VfsQuotaTrap, ERRNO_EXIST, ERRNO_ISDIR, ERRNO_LOOP, ERRNO_MFILE, ERRNO_NOENT,
-    ERRNO_NOTDIR, ERRNO_NOTEMPTY, FDFLAGS_APPEND, MAX_OPEN_FDS, OFLAGS_CREAT, OFLAGS_DIRECTORY,
-    OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
+    has_whiteout_component, MemNode, VfsQuotaTrap, ERRNO_EXIST, ERRNO_ISDIR, ERRNO_LOOP,
+    ERRNO_MFILE, ERRNO_NOENT, ERRNO_NOTDIR, ERRNO_NOTEMPTY, FDFLAGS_APPEND, MAX_OPEN_FDS,
+    OFLAGS_CREAT, OFLAGS_DIRECTORY, OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
 };
 use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_ops::{MemVfs, NodeKind, OpenFd, OverlayNode};
@@ -53,6 +53,11 @@ impl MemVfs {
         let (excl, trunc) = ((oflags & OFLAGS_EXCL) != 0, (oflags & OFLAGS_TRUNC) != 0);
         let writable = (rights & RIGHTS_FD_WRITE) != 0 || create || trunc;
         let append = (fdflags & FDFLAGS_APPEND) != 0;
+
+        // F1: reject guest creation or write access to reserved OCI whiteout `.wh.*` names.
+        if (create || writable || trunc) && has_whiteout_component(&path) {
+            return Ok(Err(ERRNO_INVAL));
+        }
 
         match self.kind_at(&path) {
             Some(NodeKind::Symlink) => Ok(Err(ERRNO_LOOP)),
@@ -163,6 +168,9 @@ impl MemVfs {
             Ok(p) => p,
             Err(e) => return Ok(e),
         };
+        if has_whiteout_component(&path) {
+            return Ok(ERRNO_INVAL);
+        }
         if path.is_empty() || self.kind_at(&path).is_some() {
             return Ok(ERRNO_EXIST);
         }
@@ -243,46 +251,10 @@ impl MemVfs {
     }
 
     pub(crate) fn diff_tar_sha256(&self) -> [u8; 32] {
-        let mut builder = tar::Builder::new(HashWriter(Sha256::new()));
-        for (path, entry) in &self.overlay {
-            if path.is_empty() {
-                continue;
-            }
-            let mut hdr = tar::Header::new_ustar();
-            hdr.set_mtime(0);
-            hdr.set_uid(0);
-            hdr.set_gid(0);
-            match entry {
-                OverlayNode::Dir => {
-                    hdr.set_entry_type(tar::EntryType::Directory);
-                    hdr.set_mode(0o755);
-                    hdr.set_size(0);
-                    let _ = builder.append_data(&mut hdr, format!("{path}/"), std::io::empty());
-                }
-                OverlayNode::File(bytes) => {
-                    hdr.set_entry_type(tar::EntryType::Regular);
-                    hdr.set_mode(0o644);
-                    hdr.set_size(bytes.len() as u64);
-                    let _ = builder.append_data(&mut hdr, path, bytes.as_slice());
-                }
-                OverlayNode::Deleted => {
-                    let wh = match path.rsplit_once('/') {
-                        Some((p, n)) => format!("{p}/.wh.{n}"),
-                        None => format!(".wh.{path}"),
-                    };
-                    hdr.set_entry_type(tar::EntryType::Regular);
-                    hdr.set_mode(0o600);
-                    hdr.set_size(0);
-                    let _ = builder.append_data(&mut hdr, wh, std::io::empty());
-                }
-            }
+        let mut writer = HashWriter(Sha256::new());
+        if let Ok(diff) = self.diff_from_base() {
+            let _ = self.write_diff_tar_to(&diff, &mut writer, u32::MAX, false);
         }
-        let _ = builder.finish();
-        builder
-            .into_inner()
-            .expect("tar hash finish")
-            .0
-            .finalize()
-            .into()
+        writer.0.finalize().into()
     }
 }

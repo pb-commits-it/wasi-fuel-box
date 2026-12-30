@@ -23,8 +23,8 @@ pub use crate::snapshot_wire::{WfbxHeader, WfbxVerifyError, WASMTIME_ABI_VERSION
 use crate::snapshot_wizer::compile_prewarmed_cwasm;
 pub use crate::snapshot_wizer::PREWARM_INIT_FUEL_BUDGET;
 use crate::{
-    base_wasmtime_config, classify_outcome, BoxError, ExecReceipt, MemTree, SandboxPolicy,
-    SandboxStoreState, RECEIPT_SCHEMA_V1,
+    base_wasmtime_config, classify_outcome, BoxError, ExecReceipt, MemTree, MemVfs, SandboxPolicy,
+    SandboxStoreState, VfsDiff, RECEIPT_SCHEMA_V1,
 };
 
 struct SlotSemaphore {
@@ -216,13 +216,12 @@ impl SnapshotPool {
         })
     }
 
-    /// Execute one capability-isolated guest run on a warm CoW pool slot.
-    pub fn execute(
+    fn execute_internal(
         &self,
         policy: &SandboxPolicy,
         ro_tree: &MemTree,
         stdin: &[u8],
-    ) -> Result<ExecReceipt, BoxError> {
+    ) -> Result<(ExecReceipt, MemVfs), BoxError> {
         if policy.max_memory_bytes > POOL_MAX_MEMORY_BYTES {
             return Err(format!(
                 "policy.max_memory_bytes ({}) exceeds pool slot reservation ({POOL_MAX_MEMORY_BYTES})",
@@ -232,7 +231,8 @@ impl SnapshotPool {
         }
         let deadline = self.epoch.resolve_deadline_ticks(policy)?;
         if deadline == Some(0) {
-            return Ok(zero_budget_receipt(ro_tree, policy));
+            let vfs = MemVfs::new(ro_tree, policy.max_vfs_bytes, policy.max_vfs_inodes);
+            return Ok((zero_budget_receipt(ro_tree, policy), vfs));
         }
         let _permit = self.sem.acquire();
         let mut store = build_sandbox_store(&self.engine, &self.epoch, policy, ro_tree, stdin)?;
@@ -257,17 +257,56 @@ impl SnapshotPool {
         let (exit_code, termination) = classify_outcome(call_res, store.data());
         let state = store.into_data();
         let vfs_diff_sha256 = state.vfs.diff_tar_sha256();
+        let vfs_bytes_written = state.vfs.resident_file_bytes();
 
-        Ok(ExecReceipt {
+        let receipt = ExecReceipt {
             schema: RECEIPT_SCHEMA_V1,
             exit_code,
             termination,
             fuel_consumed,
             peak_memory_bytes: state.limiter.peak_memory_bytes(),
-            vfs_bytes_written: state.vfs.resident_file_bytes(),
+            vfs_bytes_written,
             stdout: state.stdio.stdout,
             stderr: state.stdio.stderr,
             vfs_diff_sha256,
-        })
+        };
+        Ok((receipt, state.vfs))
+    }
+
+    /// Execute one capability-isolated guest run on a warm CoW pool slot.
+    pub fn execute(
+        &self,
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<ExecReceipt, BoxError> {
+        let (receipt, _) = self.execute_internal(policy, ro_tree, stdin)?;
+        Ok(receipt)
+    }
+
+    /// Execute one warm CoW pool run and return both the receipt and canonical [`VfsDiff`].
+    pub fn execute_with_diff(
+        &self,
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<(ExecReceipt, VfsDiff), BoxError> {
+        let (receipt, vfs) = self.execute_internal(policy, ro_tree, stdin)?;
+        let diff = vfs.diff_from_base()?;
+        Ok((receipt, diff))
+    }
+
+    /// Execute one warm CoW pool run and return the receipt, canonical [`VfsDiff`], and exported
+    /// merged [`MemTree`] bounded by `(policy.max_vfs_bytes, policy.max_vfs_inodes)`.
+    pub fn execute_with_export(
+        &self,
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<(ExecReceipt, VfsDiff, MemTree), BoxError> {
+        let (receipt, vfs) = self.execute_internal(policy, ro_tree, stdin)?;
+        let diff = vfs.diff_from_base()?;
+        let exported = vfs.export_workspace_tree(policy.max_vfs_bytes, policy.max_vfs_inodes)?;
+        Ok((receipt, diff, exported))
     }
 }

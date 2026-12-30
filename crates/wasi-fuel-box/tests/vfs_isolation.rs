@@ -628,3 +628,31 @@ fn main() {
         .expect("exec");
     assert_eq!(r.termination, TerminationReason::OutOfFuel);
 }
+
+#[test]
+fn rust_std_guest_cannot_create_oci_whiteout_files_to_spoof_deletions() {
+    let guest_rs = r#"
+use std::fs;
+use std::io::ErrorKind;
+
+fn main() {
+    let err_file = fs::write("/.wh.ro", b"").expect_err(".wh.ro file must fail closed");
+    assert_eq!(err_file.kind(), ErrorKind::InvalidInput);
+    let err_dir = fs::create_dir("/.wh.dir").expect_err(".wh.dir mkdir must fail closed");
+    assert_eq!(err_dir.kind(), ErrorKind::InvalidInput);
+    let kept = fs::read_to_string("/ro/keep.txt").expect("seeded file intact");
+    print!("{kept}");
+}
+"#;
+    let wasm = compile_rust_wasi("vfs_reject_wh_spoof", guest_rs, false).expect("compile");
+    let engine = SandboxEngine::new().expect("engine");
+    let mut base = MemTree::new();
+    base.insert_file("/ro/keep.txt", b"safe".to_vec()).unwrap();
+    let (receipt, diff, exported) = engine
+        .execute_with_export(&wasm, &SandboxPolicy::default(), &base, &[])
+        .expect("execute_with_export");
+    assert_eq!(receipt.termination, TerminationReason::Completed);
+    assert_eq!(receipt.stdout, b"safe");
+    assert!(diff.is_empty());
+    assert_eq!(exported, base);
+}

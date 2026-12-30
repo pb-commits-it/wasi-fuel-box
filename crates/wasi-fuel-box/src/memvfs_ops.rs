@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use crate::determinism::{ERRNO_BADF, ERRNO_INVAL, ERRNO_NOTCAPABLE};
 use crate::memvfs::{
-    MemNode, MemTree, VfsQuotaTrap, ERRNO_LOOP, ERRNO_NAMETOOLONG, ERRNO_NOENT, ERRNO_NOTDIR,
-    MAX_VFS_DEPTH, MAX_VFS_NAME_LEN, MAX_VFS_PATH_LEN,
+    has_whiteout_component, sanitize_tree_path, MemNode, MemTree, VfsQuotaTrap, ERRNO_LOOP,
+    ERRNO_NAMETOOLONG, ERRNO_NOENT, ERRNO_NOTDIR, MAX_VFS_DEPTH, MAX_VFS_NAME_LEN,
+    MAX_VFS_PATH_LEN,
 };
+use crate::BoxError;
 
 #[derive(Clone, Debug)]
 pub(crate) enum OverlayNode {
@@ -44,7 +46,8 @@ pub(crate) enum NodeKind {
     Symlink,
 }
 
-pub(crate) struct MemVfs {
+/// Copy-on-write in-memory virtual filesystem over an immutable [`MemTree`] snapshot.
+pub struct MemVfs {
     pub(crate) base: MemTree,
     pub(crate) overlay: BTreeMap<String, OverlayNode>,
     pub(crate) fds: BTreeMap<i32, OpenFd>,
@@ -57,7 +60,8 @@ pub(crate) struct MemVfs {
 }
 
 impl MemVfs {
-    pub(crate) fn new(base: &MemTree, max_bytes: usize, max_inodes: u32) -> Self {
+    /// Construct a new copy-on-write `MemVfs` layered over `base` under hard byte and inode caps.
+    pub fn new(base: &MemTree, max_bytes: usize, max_inodes: u32) -> Self {
         let mut fds = BTreeMap::new();
         fds.insert(
             3,
@@ -78,7 +82,18 @@ impl MemVfs {
         }
     }
 
-    pub(crate) fn resident_file_bytes(&self) -> usize {
+    /// Return the immutable base [`MemTree`] snapshot backing this `MemVfs`.
+    pub fn base_snapshot(&self) -> &MemTree {
+        &self.base
+    }
+
+    /// Return total retained overlay bytes (path keys + file backing capacities).
+    pub fn overlay_bytes(&self) -> usize {
+        self.overlay_bytes
+    }
+
+    /// Return net file content bytes currently stored in the CoW overlay.
+    pub fn resident_file_bytes(&self) -> usize {
         self.overlay
             .values()
             .map(|n| match n {
@@ -86,6 +101,102 @@ impl MemVfs {
                 _ => 0,
             })
             .sum()
+    }
+
+    /// Return the count of currently live inodes (`base` + `overlay` minus tombstones).
+    pub fn active_inodes(&self) -> usize {
+        self.active_inodes
+    }
+
+    /// Create a directory at `path` under the configured byte and inode quotas.
+    pub fn create_dir_path(&mut self, path: &str) -> Result<(), BoxError> {
+        let norm = sanitize_tree_path(path)?;
+        if norm.is_empty() {
+            return Err("cannot create root directory".into());
+        }
+        if has_whiteout_component(&norm) {
+            return Err(
+                format!("reserved `.wh.` whiteout path component forbidden: `{norm}`").into(),
+            );
+        }
+        if self.kind_at(&norm).is_some() {
+            return Err(format!("path `{norm}` already exists").into());
+        }
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            if !matches!(self.kind_at(parent), Some(NodeKind::Dir)) {
+                return Err(format!("parent directory `{parent}` does not exist").into());
+            }
+        }
+        let is_new = self.check_new_inode(&norm)?;
+        let old_cost = self.entry_cost(&norm);
+        let desired = self
+            .overlay_bytes
+            .saturating_sub(old_cost)
+            .saturating_add(norm.len());
+        if desired > self.max_bytes {
+            self.quota_exceeded = true;
+            return Err(Box::new(VfsQuotaTrap::Bytes {
+                desired,
+                max: self.max_bytes,
+            }));
+        }
+        self.overlay.insert(norm, OverlayNode::Dir);
+        self.overlay_bytes = desired;
+        if is_new {
+            self.active_inodes += 1;
+        }
+        Ok(())
+    }
+
+    /// Create or overwrite a regular file at `path` under the configured byte and inode quotas.
+    pub fn write_file_path(&mut self, path: &str, bytes: &[u8]) -> Result<(), BoxError> {
+        let norm = sanitize_tree_path(path)?;
+        if norm.is_empty() {
+            return Err("cannot write file over root directory".into());
+        }
+        if has_whiteout_component(&norm) {
+            return Err(
+                format!("reserved `.wh.` whiteout path component forbidden: `{norm}`").into(),
+            );
+        }
+        match self.kind_at(&norm) {
+            Some(NodeKind::Dir) => return Err(format!("path `{norm}` is a directory").into()),
+            Some(NodeKind::Symlink) => return Err(format!("path `{norm}` is a symlink").into()),
+            None => {
+                if let Some((parent, _)) = norm.rsplit_once('/') {
+                    if !matches!(self.kind_at(parent), Some(NodeKind::Dir)) {
+                        return Err(format!("parent directory `{parent}` does not exist").into());
+                    }
+                }
+                let _ = self.check_new_inode(&norm)?;
+            }
+            Some(NodeKind::File(_)) => {}
+        }
+        self.ensure_cow_file(&norm, bytes.len())?;
+        if let Some(OverlayNode::File(v)) = self.overlay.get_mut(&norm) {
+            v.copy_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    /// Unlink a regular file at `path` under the configured quotas.
+    pub fn unlink_file_path(&mut self, path: &str) -> Result<(), BoxError> {
+        let norm = sanitize_tree_path(path)?;
+        match self.unlink_resolved(norm.clone(), false, u64::MAX, None)? {
+            Ok((0, _)) => Ok(()),
+            Ok((code, _)) => Err(format!("unlink `{norm}` failed with errno {code}").into()),
+            Err(_) => Err("unlink scan aborted".into()),
+        }
+    }
+
+    /// Remove an empty directory at `path` under the configured quotas.
+    pub fn remove_dir_path(&mut self, path: &str) -> Result<(), BoxError> {
+        let norm = sanitize_tree_path(path)?;
+        match self.unlink_resolved(norm.clone(), true, u64::MAX, None)? {
+            Ok((0, _)) => Ok(()),
+            Ok((code, _)) => Err(format!("rmdir `{norm}` failed with errno {code}").into()),
+            Err(_) => Err("rmdir scan aborted".into()),
+        }
     }
 
     pub(crate) fn entry_cost(&self, path: &str) -> usize {

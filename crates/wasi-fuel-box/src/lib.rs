@@ -7,6 +7,7 @@ pub mod epoch;
 pub(crate) mod guest_mem;
 pub mod limits;
 pub mod memvfs;
+pub mod memvfs_diff;
 pub(crate) mod memvfs_dir;
 pub(crate) mod memvfs_io;
 pub(crate) mod memvfs_ops;
@@ -31,7 +32,10 @@ pub use epoch::{
 };
 use limits::{MemoryLimitTrap, SandboxLimiter, TableLimitTrap};
 pub use memvfs::{MemTree, VfsQuotaTrap};
-use memvfs_ops::MemVfs;
+pub use memvfs_diff::{
+    VfsDiff, VfsDiffCounts, VfsDiffEntry, VfsDiffOp, VfsEntryKind, VfsExportError,
+};
+pub use memvfs_ops::MemVfs;
 pub use receipt::{ExecReceipt, SandboxPolicy, TerminationReason, RECEIPT_SCHEMA_V1};
 pub use snapshot::SnapshotPool;
 use wasmtime::{Config, Engine, Linker, Module, Trap};
@@ -198,18 +202,18 @@ impl SandboxEngine {
         self.execute_with_vfs(wasm_or_wat, policy, &MemTree::new(), stdin)
     }
 
-    /// Compile and execute a `.wasm` or `.wat` module with CoW `ro_tree` and `stdin`.
-    pub fn execute_with_vfs(
+    fn execute_internal(
         &self,
         wasm_or_wat: &[u8],
         policy: &SandboxPolicy,
         ro_tree: &MemTree,
         stdin: &[u8],
-    ) -> Result<ExecReceipt, BoxError> {
+    ) -> Result<(ExecReceipt, MemVfs), BoxError> {
         let deadline = self.epoch.resolve_deadline_ticks(policy)?;
         let module = Module::new(&self.engine, wasm_or_wat)?;
         if deadline == Some(0) {
-            return Ok(zero_budget_receipt(ro_tree, policy));
+            let vfs = MemVfs::new(ro_tree, policy.max_vfs_bytes, policy.max_vfs_inodes);
+            return Ok((zero_budget_receipt(ro_tree, policy), vfs));
         }
 
         let mut store = build_sandbox_store(&self.engine, &self.epoch, policy, ro_tree, stdin)?;
@@ -237,17 +241,59 @@ impl SandboxEngine {
         let (exit_code, termination) = classify_outcome(call_res, store.data());
         let state = store.into_data();
         let vfs_diff_sha256 = state.vfs.diff_tar_sha256();
+        let vfs_bytes_written = state.vfs.resident_file_bytes();
 
-        Ok(ExecReceipt {
+        let receipt = ExecReceipt {
             schema: RECEIPT_SCHEMA_V1,
             exit_code,
             termination,
             fuel_consumed,
             peak_memory_bytes: state.limiter.peak_memory_bytes(),
-            vfs_bytes_written: state.vfs.resident_file_bytes(),
+            vfs_bytes_written,
             stdout: state.stdio.stdout,
             stderr: state.stdio.stderr,
             vfs_diff_sha256,
-        })
+        };
+        Ok((receipt, state.vfs))
+    }
+
+    /// Compile and execute a `.wasm` or `.wat` module with CoW `ro_tree` and `stdin`.
+    pub fn execute_with_vfs(
+        &self,
+        wasm_or_wat: &[u8],
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<ExecReceipt, BoxError> {
+        let (receipt, _) = self.execute_internal(wasm_or_wat, policy, ro_tree, stdin)?;
+        Ok(receipt)
+    }
+
+    /// Compile and execute a `.wasm` or `.wat` module and return both the receipt and canonical [`VfsDiff`].
+    pub fn execute_with_diff(
+        &self,
+        wasm_or_wat: &[u8],
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<(ExecReceipt, VfsDiff), BoxError> {
+        let (receipt, vfs) = self.execute_internal(wasm_or_wat, policy, ro_tree, stdin)?;
+        let diff = vfs.diff_from_base()?;
+        Ok((receipt, diff))
+    }
+
+    /// Compile and execute a `.wasm` or `.wat` module and return the receipt, canonical [`VfsDiff`],
+    /// and exported merged [`MemTree`] bounded by `(policy.max_vfs_bytes, policy.max_vfs_inodes)`.
+    pub fn execute_with_export(
+        &self,
+        wasm_or_wat: &[u8],
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<(ExecReceipt, VfsDiff, MemTree), BoxError> {
+        let (receipt, vfs) = self.execute_internal(wasm_or_wat, policy, ro_tree, stdin)?;
+        let diff = vfs.diff_from_base()?;
+        let exported = vfs.export_workspace_tree(policy.max_vfs_bytes, policy.max_vfs_inodes)?;
+        Ok((receipt, diff, exported))
     }
 }

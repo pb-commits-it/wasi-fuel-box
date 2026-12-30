@@ -67,7 +67,7 @@ pub(crate) enum MemNode {
 }
 
 /// Immutable read-only directory tree shared zero-copy across sandbox runs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemTree {
     pub(crate) nodes: BTreeMap<String, MemNode>,
 }
@@ -78,7 +78,12 @@ impl Default for MemTree {
     }
 }
 
-fn sanitize_tree_path(path: &str) -> Result<String, BoxError> {
+/// Returns `true` if any path component begins with the reserved OCI whiteout prefix `.wh.`.
+pub(crate) fn has_whiteout_component(path: &str) -> bool {
+    path.split('/').any(|seg| seg.starts_with(".wh."))
+}
+
+pub(crate) fn sanitize_tree_path(path: &str) -> Result<String, BoxError> {
     if path.contains('\0') {
         return Err("MemTree path contains NUL byte".into());
     }
