@@ -8,6 +8,56 @@ use crate::SandboxStoreState;
 
 pub(crate) const WASI_MODULE: &str = "wasi_snapshot_preview1";
 
+fn write_string_table(
+    c: &mut Caller<'_, SandboxStoreState>,
+    ptrs_p: i32,
+    buf_p: i32,
+    entries: &[Vec<u8>],
+) -> anyhow::Result<i32> {
+    if entries.is_empty() {
+        return Ok(ERRNO_SUCCESS);
+    }
+    let Ok(mem) = guest_memory(c) else {
+        return Ok(ERRNO_FAULT);
+    };
+    let Ok(ptrs_off) = usize::try_from(ptrs_p) else {
+        return Ok(ERRNO_FAULT);
+    };
+    let Ok(buf_off) = usize::try_from(buf_p) else {
+        return Ok(ERRNO_FAULT);
+    };
+    let Some(ptrs_bytes) = entries.len().checked_mul(4) else {
+        return Ok(ERRNO_FAULT);
+    };
+    let total_buf: usize = entries.iter().map(Vec::len).sum();
+    let (Some(ptrs_end), Some(buf_end)) = (
+        ptrs_off.checked_add(ptrs_bytes),
+        buf_off.checked_add(total_buf),
+    ) else {
+        return Ok(ERRNO_FAULT);
+    };
+    let mem_sz = mem.data_size(&*c);
+    if ptrs_end > mem_sz || buf_end > mem_sz {
+        return Ok(ERRNO_FAULT);
+    }
+    charge_host_fuel(
+        c,
+        (total_buf as u64 / 64).saturating_add(entries.len() as u64),
+    )?;
+    let mut cur_ptr = ptrs_off;
+    let mut cur_buf = buf_off;
+    for item in entries {
+        if write_u32(&mem, c, cur_ptr as i32, cur_buf as u32).is_err()
+            || write_bytes(&mem, c, cur_buf as i32, item).is_err()
+        {
+            return Ok(ERRNO_FAULT);
+        }
+        cur_ptr += 4;
+        cur_buf += item.len();
+    }
+    Ok(ERRNO_SUCCESS)
+}
+
 pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyhow::Result<()> {
     linker.func_wrap(
         WASI_MODULE,
@@ -17,8 +67,10 @@ pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyho
             let Ok(mem) = guest_memory(&mut c) else {
                 return Ok(ERRNO_FAULT);
             };
-            if write_u32(&mem, &mut c, cnt_p, 0).is_err()
-                || write_u32(&mem, &mut c, sz_p, 0).is_err()
+            let cnt = c.data().env_entries.len() as u32;
+            let sz = c.data().env_entries.iter().map(Vec::len).sum::<usize>() as u32;
+            if write_u32(&mem, &mut c, cnt_p, cnt).is_err()
+                || write_u32(&mem, &mut c, sz_p, sz).is_err()
             {
                 return Ok(ERRNO_FAULT);
             }
@@ -28,9 +80,13 @@ pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyho
     linker.func_wrap(
         WASI_MODULE,
         "environ_get",
-        |mut c: Caller<'_, SandboxStoreState>, _: i32, _: i32| -> anyhow::Result<i32> {
+        |mut c: Caller<'_, SandboxStoreState>, environ_p: i32, buf_p: i32| -> anyhow::Result<i32> {
             charge_host_fuel(&mut c, 1)?;
-            Ok(ERRNO_SUCCESS)
+            if c.data().env_entries.is_empty() {
+                return Ok(ERRNO_SUCCESS);
+            }
+            let entries = c.data().env_entries.clone();
+            write_string_table(&mut c, environ_p, buf_p, &entries)
         },
     )?;
     linker.func_wrap(
@@ -41,8 +97,10 @@ pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyho
             let Ok(mem) = guest_memory(&mut c) else {
                 return Ok(ERRNO_FAULT);
             };
-            if write_u32(&mem, &mut c, cnt_p, 1).is_err()
-                || write_u32(&mem, &mut c, sz_p, 8).is_err()
+            let cnt = c.data().arg_entries.len() as u32;
+            let sz = c.data().arg_entries.iter().map(Vec::len).sum::<usize>() as u32;
+            if write_u32(&mem, &mut c, cnt_p, cnt).is_err()
+                || write_u32(&mem, &mut c, sz_p, sz).is_err()
             {
                 return Ok(ERRNO_FAULT);
             }
@@ -54,15 +112,11 @@ pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyho
         "args_get",
         |mut c: Caller<'_, SandboxStoreState>, argv_p: i32, buf_p: i32| -> anyhow::Result<i32> {
             charge_host_fuel(&mut c, 1)?;
-            let Ok(mem) = guest_memory(&mut c) else {
-                return Ok(ERRNO_FAULT);
-            };
-            if write_u32(&mem, &mut c, argv_p, buf_p as u32).is_err()
-                || write_bytes(&mem, &mut c, buf_p, b"sandbox\0").is_err()
-            {
-                return Ok(ERRNO_FAULT);
+            if c.data().arg_entries.is_empty() {
+                return Ok(ERRNO_SUCCESS);
             }
-            Ok(ERRNO_SUCCESS)
+            let entries = c.data().arg_entries.clone();
+            write_string_table(&mut c, argv_p, buf_p, &entries)
         },
     )?;
     linker.func_wrap(

@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::determinism::{ERRNO_BADF, ERRNO_INVAL, ERRNO_NOTCAPABLE};
 use crate::memvfs::{
     has_whiteout_component, MemNode, VfsQuotaTrap, ERRNO_EXIST, ERRNO_ISDIR, ERRNO_LOOP,
-    ERRNO_MFILE, ERRNO_NOENT, ERRNO_NOTDIR, ERRNO_NOTEMPTY, FDFLAGS_APPEND, MAX_OPEN_FDS,
-    OFLAGS_CREAT, OFLAGS_DIRECTORY, OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
+    ERRNO_MFILE, ERRNO_NOENT, ERRNO_NOTDIR, ERRNO_NOTEMPTY, ERRNO_ROFS, FDFLAGS_APPEND,
+    MAX_OPEN_FDS, OFLAGS_CREAT, OFLAGS_DIRECTORY, OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
 };
 use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_ops::{MemVfs, NodeKind, OpenFd, OverlayNode};
@@ -66,7 +66,11 @@ impl MemVfs {
                     return Ok(Err(ERRNO_EXIST));
                 }
                 if trunc {
-                    return Ok(Err(ERRNO_ISDIR));
+                    return Ok(Err(if self.is_read_only(&path) {
+                        ERRNO_ROFS
+                    } else {
+                        ERRNO_ISDIR
+                    }));
                 }
                 Ok(Ok(self.alloc_fd(OpenFd::Dir { path })))
             }
@@ -76,6 +80,9 @@ impl MemVfs {
                 }
                 if excl && create {
                     return Ok(Err(ERRNO_EXIST));
+                }
+                if (writable || create || trunc) && self.is_read_only(&path) {
+                    return Ok(Err(ERRNO_ROFS));
                 }
                 if trunc {
                     self.ensure_cow_file(&path, 0)?;
@@ -92,6 +99,9 @@ impl MemVfs {
             None => {
                 if !create || dir_only {
                     return Ok(Err(ERRNO_NOENT));
+                }
+                if self.is_read_only(&path) {
+                    return Ok(Err(ERRNO_ROFS));
                 }
                 if let Some((parent, _)) = path.rsplit_once('/') {
                     if !matches!(self.kind_at(parent), Some(NodeKind::Dir)) {
@@ -137,6 +147,9 @@ impl MemVfs {
         src: &[u8],
         append: bool,
     ) -> Result<Result<usize, i32>, VfsQuotaTrap> {
+        if self.is_read_only(path) {
+            return Ok(Err(ERRNO_ROFS));
+        }
         let cur_len = match self.kind_at(path) {
             Some(NodeKind::File(n)) => n,
             _ => return Ok(Err(ERRNO_BADF)),
@@ -155,6 +168,9 @@ impl MemVfs {
     }
 
     pub(crate) fn resize_file(&mut self, path: &str, size: u64) -> Result<i32, VfsQuotaTrap> {
+        if self.is_read_only(path) {
+            return Ok(ERRNO_ROFS);
+        }
         let sz = usize::try_from(size).unwrap_or(self.max_bytes.saturating_add(1));
         if !matches!(self.kind_at(path), Some(NodeKind::File(_))) {
             return Ok(ERRNO_BADF);
@@ -170,6 +186,9 @@ impl MemVfs {
         };
         if has_whiteout_component(&path) {
             return Ok(ERRNO_INVAL);
+        }
+        if self.is_read_only(&path) {
+            return Ok(ERRNO_ROFS);
         }
         if path.is_empty() || self.kind_at(&path).is_some() {
             return Ok(ERRNO_EXIST);
@@ -192,11 +211,15 @@ impl MemVfs {
                 max: self.max_bytes,
             });
         }
-        self.overlay.insert(path, OverlayNode::Dir);
+        let mask = self.compute_rule_mask(&path);
+        let _ = self.check_path_quotas_and_headroom(mask, old_cost, path.len(), is_new)?;
+        let new_cost = path.len();
+        self.overlay.insert(path.clone(), OverlayNode::Dir);
         self.overlay_bytes = desired;
         if is_new {
             self.active_inodes += 1;
         }
+        self.commit_path_usage(&path, mask, old_cost, new_cost, i32::from(is_new), true);
         Ok(0)
     }
 
@@ -209,6 +232,9 @@ impl MemVfs {
     ) -> Result<Result<(i32, u64), DirScanStop>, VfsQuotaTrap> {
         if path.is_empty() {
             return Ok(Ok((ERRNO_NOTCAPABLE, 1)));
+        }
+        if self.is_read_only(&path) || (want_dir && self.is_ancestor_of_ro_mount(&path)) {
+            return Ok(Ok((ERRNO_ROFS, 1)));
         }
         let mut scan_fuel = 1u64;
         match self.kind_at(&path) {
@@ -231,6 +257,7 @@ impl MemVfs {
         }
         let old_cost = self.entry_cost(&path);
         let base_after = self.overlay_bytes.saturating_sub(old_cost);
+        let mask = self.compute_rule_mask(&path);
         if self.base.nodes.contains_key(&path) {
             let desired = base_after.saturating_add(path.len());
             if desired > self.max_bytes {
@@ -240,11 +267,15 @@ impl MemVfs {
                     max: self.max_bytes,
                 });
             }
+            let _ = self.check_path_quotas_and_headroom(mask, old_cost, path.len(), false)?;
+            let new_cost = path.len();
             self.overlay_bytes = desired;
-            self.overlay.insert(path, OverlayNode::Deleted);
+            self.overlay.insert(path.clone(), OverlayNode::Deleted);
+            self.commit_path_usage(&path, mask, old_cost, new_cost, -1, true);
         } else {
             self.overlay_bytes = base_after;
             self.overlay.remove(&path);
+            self.commit_path_usage(&path, mask, old_cost, 0, -1, false);
         }
         self.active_inodes = self.active_inodes.saturating_sub(1);
         Ok(Ok((0, scan_fuel)))

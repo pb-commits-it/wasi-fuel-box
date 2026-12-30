@@ -11,6 +11,7 @@ pub mod memvfs_diff;
 pub(crate) mod memvfs_dir;
 pub(crate) mod memvfs_io;
 pub(crate) mod memvfs_ops;
+pub mod policy;
 pub mod receipt;
 pub mod snapshot;
 pub(crate) mod snapshot_wire;
@@ -36,6 +37,11 @@ pub use memvfs_diff::{
     VfsDiff, VfsDiffCounts, VfsDiffEntry, VfsDiffOp, VfsEntryKind, VfsExportError,
 };
 pub use memvfs_ops::MemVfs;
+pub use policy::{
+    CapabilityPolicy, PathQuotaRule, PolicyError, CAPABILITY_POLICY_SCHEMA_V1, MAX_ARGS,
+    MAX_ARGS_BYTES, MAX_ENV_BYTES, MAX_ENV_VARS, MAX_GLOB_LEN, MAX_GLOB_WILDCARDS,
+    MAX_POLICY_PATH_QUOTAS, MAX_POLICY_RO_MOUNTS,
+};
 pub use receipt::{ExecReceipt, SandboxPolicy, TerminationReason, RECEIPT_SCHEMA_V1};
 pub use snapshot::SnapshotPool;
 use wasmtime::{Config, Engine, Linker, Module, Trap};
@@ -55,6 +61,8 @@ pub(crate) struct SandboxStoreState {
     pub(crate) epoch_counter: Arc<AtomicU64>,
     pub(crate) epoch_deadline_abs: Option<u64>,
     pub(crate) epoch_interrupted: bool,
+    pub(crate) env_entries: Vec<Vec<u8>>,
+    pub(crate) arg_entries: Vec<Vec<u8>>,
 }
 
 impl SandboxStoreState {
@@ -64,18 +72,28 @@ impl SandboxStoreState {
         stdin: &[u8],
         epoch_counter: Arc<AtomicU64>,
         epoch_deadline_abs: Option<u64>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, BoxError> {
+        let compiled = policy.capabilities.compile()?;
+        Ok(Self {
             limiter: SandboxLimiter::new(policy.max_memory_bytes, policy.max_table_elements),
             clock: VirtualClock::new(policy.clock_epoch_ns, policy.clock_step_ns),
             rng: DeterministicRng::new(policy.rng_seed),
             stdio: StdioBuffers::new(stdin, policy.max_stdio_bytes),
-            vfs: MemVfs::new(ro_tree, policy.max_vfs_bytes, policy.max_vfs_inodes),
+            vfs: MemVfs::new_with_capabilities(
+                ro_tree,
+                policy.max_vfs_bytes,
+                policy.max_vfs_inodes,
+                compiled.read_only_mounts,
+                compiled.path_quotas,
+                compiled.total_glob_pattern_bytes,
+            ),
             epoch_ns: policy.clock_epoch_ns,
             epoch_counter,
             epoch_deadline_abs,
             epoch_interrupted: false,
-        }
+            env_entries: compiled.env_entries,
+            arg_entries: compiled.arg_entries,
+        })
     }
 
     pub(crate) fn check_epoch(&mut self) -> anyhow::Result<()> {
@@ -209,6 +227,7 @@ impl SandboxEngine {
         ro_tree: &MemTree,
         stdin: &[u8],
     ) -> Result<(ExecReceipt, MemVfs), BoxError> {
+        policy.capabilities.validate()?;
         let deadline = self.epoch.resolve_deadline_ticks(policy)?;
         let module = Module::new(&self.engine, wasm_or_wat)?;
         if deadline == Some(0) {

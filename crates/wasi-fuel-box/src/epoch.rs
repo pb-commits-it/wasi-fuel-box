@@ -249,7 +249,7 @@ pub(crate) fn build_sandbox_store(
         None => None,
     };
 
-    let state = SandboxStoreState::new(policy, ro_tree, stdin, epoch.counter(), deadline_abs);
+    let state = SandboxStoreState::new(policy, ro_tree, stdin, epoch.counter(), deadline_abs)?;
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limiter);
     store.set_fuel(policy.fuel_budget)?;

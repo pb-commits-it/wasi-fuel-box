@@ -229,6 +229,7 @@ impl SnapshotPool {
             )
             .into());
         }
+        policy.capabilities.validate()?;
         let deadline = self.epoch.resolve_deadline_ticks(policy)?;
         if deadline == Some(0) {
             let vfs = MemVfs::new(ro_tree, policy.max_vfs_bytes, policy.max_vfs_inodes);

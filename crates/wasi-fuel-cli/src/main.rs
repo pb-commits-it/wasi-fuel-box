@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 use wasi_fuel_box::adversarial::run_adversarial_suite;
 use wasi_fuel_box::snapshot::WfbxHeader;
 use wasi_fuel_box::{
-    ExecReceipt, MemTree, SandboxEngine, SandboxPolicy, SnapshotPool, DEFAULT_WALL_TIME_BUDGET_MS,
+    CapabilityPolicy, ExecReceipt, MemTree, SandboxEngine, SandboxPolicy, SnapshotPool,
+    DEFAULT_WALL_TIME_BUDGET_MS,
 };
 
 #[derive(Parser)]
@@ -67,6 +68,9 @@ enum Cmd {
         seed_hex: String,
         #[arg(long)]
         ro_tar: Option<PathBuf>,
+        /// Optional path to a strict JSON `CapabilityPolicy` file (`deny_unknown_fields`).
+        #[arg(long)]
+        policy_json: Option<PathBuf>,
         #[arg(long)]
         stdin_file: Option<PathBuf>,
         #[arg(long, default_value_t = 4)]
@@ -109,6 +113,7 @@ struct BatchJob {
     max_memory_bytes: Option<usize>,
     max_vfs_bytes: Option<usize>,
     rng_seed_hex: Option<String>,
+    capabilities: Option<CapabilityPolicy>,
     stdin_utf8: Option<String>,
     stdin_hex: Option<String>,
 }
@@ -208,6 +213,7 @@ fn run_cli() -> anyhow::Result<bool> {
             step_ns,
             seed_hex,
             ro_tar,
+            policy_json,
             stdin_file,
             pool_slots,
             hmac_key_file,
@@ -215,6 +221,13 @@ fn run_cli() -> anyhow::Result<bool> {
             json,
         } => {
             let blob = fs::read(&input)?;
+            let capabilities = match policy_json {
+                Some(p) => {
+                    let raw = fs::read_to_string(p)?;
+                    CapabilityPolicy::from_json(&raw).map_err(|e| anyhow::anyhow!("{e}"))?
+                }
+                None => CapabilityPolicy::default(),
+            };
             let policy = SandboxPolicy {
                 fuel_budget: fuel,
                 wall_time_budget_ms: if disable_wall_timeout {
@@ -229,6 +242,7 @@ fn run_cli() -> anyhow::Result<bool> {
                 clock_epoch_ns: epoch_ns,
                 clock_step_ns: step_ns,
                 rng_seed: parse_32_hex(&seed_hex)?,
+                capabilities,
                 ..SandboxPolicy::default()
             };
             let tree = match ro_tar {
@@ -313,6 +327,10 @@ fn run_cli() -> anyhow::Result<bool> {
                 }
                 if let Some(s) = job.rng_seed_hex {
                     pol.rng_seed = parse_32_hex(&s)?;
+                }
+                if let Some(caps) = job.capabilities {
+                    caps.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    pol.capabilities = caps;
                 }
                 let stdin = if let Some(h) = job.stdin_hex {
                     hex::decode(h)?

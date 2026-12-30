@@ -6,7 +6,8 @@ use crate::determinism::{ERRNO_BADF, ERRNO_FAULT, ERRNO_INVAL, ERRNO_NOTCAPABLE,
 use crate::epoch::EpochDeadlineTrap;
 use crate::guest_mem::{charge_host_fuel, guest_memory, write_bytes, write_u32};
 use crate::memvfs::{
-    OpenFd, ERRNO_LOOP, ERRNO_NOENT, ERRNO_NOTDIR, OFLAGS_CREAT, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
+    OpenFd, ERRNO_LOOP, ERRNO_NOENT, ERRNO_NOTDIR, ERRNO_ROFS, OFLAGS_CREAT, OFLAGS_TRUNC,
+    RIGHTS_FD_WRITE,
 };
 use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_io::path_ino;
@@ -62,11 +63,16 @@ pub(crate) fn register_dir_ops(
                 Ok(p) => p,
                 Err(code) => return Ok(code),
             };
+            let trunc = (oflags & OFLAGS_TRUNC) != 0;
+            let create = (oflags & OFLAGS_CREAT) != 0;
+            let writable = (rights_base as u64 & RIGHTS_FD_WRITE) != 0 || create || trunc;
+            if writable {
+                let gf = c.data().vfs.glob_match_fuel_if_uncached(&resolved);
+                if gf > 0 {
+                    charge_host_fuel(&mut c, gf)?;
+                }
+            }
             if let Some(NodeKind::File(cur_len)) = c.data().vfs.kind_at(&resolved) {
-                let trunc = (oflags & OFLAGS_TRUNC) != 0;
-                let writable = (rights_base as u64 & RIGHTS_FD_WRITE) != 0
-                    || (oflags & OFLAGS_CREAT) != 0
-                    || trunc;
                 let target = if trunc { 0 } else { cur_len };
                 if trunc || writable {
                     let work = c.data().vfs.cow_resize_work_bytes(&resolved, target);
@@ -105,6 +111,12 @@ pub(crate) fn register_dir_ops(
                 Err(e) => return Ok(e),
             };
             charge_path_walk(&mut c, dirfd, &raw)?;
+            if let Ok(resolved) = c.data().vfs.resolve_confined(dirfd, &raw) {
+                let gf = c.data().vfs.glob_match_fuel_if_uncached(&resolved);
+                if gf > 0 {
+                    charge_host_fuel(&mut c, gf)?;
+                }
+            }
             c.data_mut()
                 .vfs
                 .create_dir(dirfd, &raw)
@@ -132,6 +144,10 @@ pub(crate) fn register_dir_ops(
                 Ok(p) => p,
                 Err(code) => return Ok(code),
             };
+            let gf = c.data().vfs.glob_match_fuel_if_uncached(&resolved);
+            if gf > 0 {
+                charge_host_fuel(&mut c, gf)?;
+            }
             let freed_cap = match c.data().vfs.overlay.get(&resolved) {
                 Some(OverlayNode::File(v)) => v.capacity(),
                 _ => 0,
@@ -187,6 +203,10 @@ pub(crate) fn register_dir_ops(
                 Ok(p) => p,
                 Err(code) => return Ok(code),
             };
+            let gf = c.data().vfs.glob_match_fuel_if_uncached(&resolved);
+            if gf > 0 {
+                charge_host_fuel(&mut c, gf)?;
+            }
             let avail = c.get_fuel().unwrap_or(u64::MAX);
             let unlink_res = {
                 let state = c.data_mut();
@@ -380,28 +400,55 @@ pub(crate) fn register_dir_ops(
         WASI_MODULE,
         "fd_filestat_set_times",
         |mut c: Caller<'_, SandboxStoreState>,
-         _: i32,
+         fd: i32,
          _: i64,
          _: i64,
          _: i32|
          -> anyhow::Result<i32> {
             charge_host_fuel(&mut c, 1)?;
+            if (0..=2).contains(&fd) {
+                return Ok(ERRNO_SUCCESS);
+            }
+            let path = match c.data().vfs.fds.get(&fd) {
+                Some(OpenFd::Dir { path } | OpenFd::File { path, .. }) => path.as_str(),
+                None => return Ok(ERRNO_BADF),
+            };
+            if c.data().vfs.is_read_only(path) {
+                return Ok(ERRNO_ROFS);
+            }
             Ok(ERRNO_SUCCESS)
         },
     )?;
     linker.func_wrap(
         WASI_MODULE,
         "path_filestat_set_times",
-        |mut c: Caller<'_, SandboxStoreState>,
-         _: i32,
-         _: i32,
-         _: i32,
-         _: i32,
-         _: i64,
-         _: i64,
-         _: i32|
-         -> anyhow::Result<i32> {
-            charge_host_fuel(&mut c, 1)?;
+        move |mut c: Caller<'_, SandboxStoreState>,
+              dirfd: i32,
+              _fl: i32,
+              p: i32,
+              l: i32,
+              _: i64,
+              _: i64,
+              _: i32|
+              -> anyhow::Result<i32> {
+            let Ok(mem) = guest_memory(&mut c) else {
+                return Ok(ERRNO_FAULT);
+            };
+            let raw = match read_guest_path(&mem, &c, p, l) {
+                Ok(s) => s,
+                Err(e) => return Ok(e),
+            };
+            charge_path_walk(&mut c, dirfd, &raw)?;
+            let path = match c.data().vfs.resolve_confined(dirfd, &raw) {
+                Ok(s) => s,
+                Err(e) => return Ok(e),
+            };
+            if c.data().vfs.is_read_only(&path) {
+                return Ok(ERRNO_ROFS);
+            }
+            if c.data().vfs.kind_at(&path).is_none() {
+                return Ok(ERRNO_NOENT);
+            }
             Ok(ERRNO_SUCCESS)
         },
     )?;

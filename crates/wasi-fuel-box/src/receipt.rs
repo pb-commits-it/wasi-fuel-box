@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::epoch::DEFAULT_WALL_TIME_BUDGET_MS;
+use crate::policy::CapabilityPolicy;
 
 /// Canonical schema version tag emitted in every [`ExecReceipt`].
 pub const RECEIPT_SCHEMA_V1: &str = "wasi-fuel-box/v1";
@@ -39,6 +40,8 @@ pub struct SandboxPolicy {
     /// Optional deterministic epoch tick deadline overriding `wall_time_budget_ms` (must be
     /// `<= MAX_EPOCH_DEADLINE_TICKS`; useful with [`crate::EpochMode::Manual`]).
     pub epoch_deadline_ticks: Option<u64>,
+    /// Declarative `MemVfs` read-only mounts, per-path glob quotas, and virtual env/args policy.
+    pub capabilities: CapabilityPolicy,
 }
 
 impl Default for SandboxPolicy {
@@ -55,6 +58,7 @@ impl Default for SandboxPolicy {
             rng_seed: [0u8; 32],
             wall_time_budget_ms: Some(DEFAULT_WALL_TIME_BUDGET_MS),
             epoch_deadline_ticks: None,
+            capabilities: CapabilityPolicy::default(),
         }
     }
 }

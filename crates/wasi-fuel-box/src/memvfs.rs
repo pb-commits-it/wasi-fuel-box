@@ -15,6 +15,7 @@ pub const ERRNO_NAMETOOLONG: i32 = 37;
 pub const ERRNO_NOENT: i32 = 44;
 pub const ERRNO_NOTDIR: i32 = 54;
 pub const ERRNO_NOTEMPTY: i32 = 55;
+pub const ERRNO_ROFS: i32 = 69;
 pub const ERRNO_SPIPE: i32 = 70;
 
 pub const OFLAGS_CREAT: i32 = 1 << 0;
@@ -31,11 +32,27 @@ pub const MAX_VFS_DEPTH: usize = 64;
 
 pub(crate) use crate::memvfs_ops::OpenFd;
 
-/// Trap raised when a guest exceeds `max_vfs_bytes` or `max_vfs_inodes`.
+/// Trap raised when a guest exceeds global or per-path `MemVfs` byte or inode ceilings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VfsQuotaTrap {
-    Bytes { desired: usize, max: usize },
-    Inodes { desired: u32, max: u32 },
+    Bytes {
+        desired: usize,
+        max: usize,
+    },
+    Inodes {
+        desired: u32,
+        max: u32,
+    },
+    PathBytes {
+        rule_index: usize,
+        desired: usize,
+        max: usize,
+    },
+    PathInodes {
+        rule_index: usize,
+        desired: u32,
+        max: u32,
+    },
 }
 
 impl fmt::Display for VfsQuotaTrap {
@@ -51,6 +68,26 @@ impl fmt::Display for VfsQuotaTrap {
                 write!(
                     f,
                     "memvfs inode request ({desired}) exceeds max_vfs_inodes ({max})"
+                )
+            }
+            Self::PathBytes {
+                rule_index,
+                desired,
+                max,
+            } => {
+                write!(
+                    f,
+                    "memvfs path quota rule #{rule_index} byte request ({desired}) exceeds ceiling ({max})"
+                )
+            }
+            Self::PathInodes {
+                rule_index,
+                desired,
+                max,
+            } => {
+                write!(
+                    f,
+                    "memvfs path quota rule #{rule_index} inode request ({desired}) exceeds ceiling ({max})"
                 )
             }
         }

@@ -4,7 +4,7 @@ use wasmtime::{Caller, Linker};
 
 use crate::determinism::{ERRNO_BADF, ERRNO_FAULT, ERRNO_INVAL, ERRNO_SUCCESS};
 use crate::guest_mem::{charge_host_fuel, guest_memory, write_bytes, write_u64};
-use crate::memvfs::{OpenFd, ERRNO_SPIPE};
+use crate::memvfs::{OpenFd, ERRNO_SPIPE, RIGHTS_FD_WRITE};
 use crate::memvfs_ops::NodeKind;
 use crate::wasi_p1::WASI_MODULE;
 use crate::SandboxStoreState;
@@ -67,12 +67,19 @@ pub(crate) fn add_vfs_and_stdio(linker: &mut Linker<SandboxStoreState>) -> anyho
         "fd_fdstat_get",
         |mut c: Caller<'_, SandboxStoreState>, fd: i32, out_p: i32| -> anyhow::Result<i32> {
             charge_host_fuel(&mut c, 1)?;
-            let ftype = if (0..=2).contains(&fd) {
-                FTYPE_CHAR
+            let (ftype, rights) = if (0..=2).contains(&fd) {
+                (FTYPE_CHAR, u64::MAX)
             } else {
                 match c.data().vfs.fds.get(&fd) {
-                    Some(OpenFd::Dir { .. }) => FTYPE_DIR,
-                    Some(OpenFd::File { .. }) => FTYPE_FILE,
+                    Some(OpenFd::Dir { .. }) => (FTYPE_DIR, u64::MAX),
+                    Some(OpenFd::File { writable, .. }) => (
+                        FTYPE_FILE,
+                        if *writable {
+                            u64::MAX
+                        } else {
+                            !RIGHTS_FD_WRITE
+                        },
+                    ),
                     None => return Ok(ERRNO_BADF),
                 }
             };
@@ -81,8 +88,8 @@ pub(crate) fn add_vfs_and_stdio(linker: &mut Linker<SandboxStoreState>) -> anyho
             };
             let mut st = [0u8; 24];
             st[0] = ftype;
-            st[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-            st[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+            st[8..16].copy_from_slice(&rights.to_le_bytes());
+            st[16..24].copy_from_slice(&rights.to_le_bytes());
             Ok(write_bytes(&mem, &mut c, out_p, &st)
                 .err()
                 .unwrap_or(ERRNO_SUCCESS))

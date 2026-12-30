@@ -272,10 +272,13 @@ fn register_write_and_stat_syscalls(linker: &mut Linker<SandboxStoreState>) -> a
                             usize::try_from(fpos).unwrap_or(usize::MAX / 2)
                         };
                         let target_len = cur_len.max(start.saturating_add(take));
+                        let glob_fuel = c.data().vfs.glob_match_fuel_if_uncached(&path);
                         let resize_work = c.data().vfs.cow_resize_work_bytes(&path, target_len);
                         charge_host_fuel(
                             &mut c,
-                            (take.saturating_add(resize_work) as u64 / 64).saturating_add(1),
+                            (take.saturating_add(resize_work) as u64 / 64)
+                                .saturating_add(1)
+                                .saturating_add(glob_fuel),
                         )?;
                         scratch[..take].copy_from_slice(&mem.data(&c)[bp + pos..bp + pos + take]);
                         let end = match c
@@ -353,10 +356,13 @@ fn register_write_and_stat_syscalls(linker: &mut Linker<SandboxStoreState>) -> a
                     };
                     let start = usize::try_from(cur).unwrap_or(usize::MAX / 2);
                     let target_len = cur_len.max(start.saturating_add(take));
+                    let glob_fuel = c.data().vfs.glob_match_fuel_if_uncached(&path);
                     let resize_work = c.data().vfs.cow_resize_work_bytes(&path, target_len);
                     charge_host_fuel(
                         &mut c,
-                        (take.saturating_add(resize_work) as u64 / 64).saturating_add(1),
+                        (take.saturating_add(resize_work) as u64 / 64)
+                            .saturating_add(1)
+                            .saturating_add(glob_fuel),
                     )?;
                     scratch[..take].copy_from_slice(&mem.data(&c)[bp + pos..bp + pos + take]);
                     if let Err(e) = c
@@ -427,6 +433,10 @@ fn register_filestat_syscalls(linker: &mut Linker<SandboxStoreState>) -> anyhow:
             if !matches!(c.data().vfs.kind_at(&path), Some(NodeKind::File(_))) {
                 return Ok(ERRNO_BADF);
             }
+            let glob_fuel = c.data().vfs.glob_match_fuel_if_uncached(&path);
+            if glob_fuel > 0 {
+                charge_host_fuel(&mut c, glob_fuel)?;
+            }
             if let Ok(target) = usize::try_from(size) {
                 let work = c.data().vfs.cow_resize_work_bytes(&path, target);
                 if work > 0 {
@@ -467,6 +477,10 @@ fn register_filestat_syscalls(linker: &mut Linker<SandboxStoreState>) -> anyhow:
                 _ => return Ok(ERRNO_BADF),
             };
             if end > cur {
+                let glob_fuel = c.data().vfs.glob_match_fuel_if_uncached(&path);
+                if glob_fuel > 0 {
+                    charge_host_fuel(&mut c, glob_fuel)?;
+                }
                 if let Ok(target) = usize::try_from(end) {
                     let work = c.data().vfs.cow_resize_work_bytes(&path, target);
                     if work > 0 {

@@ -1,4 +1,4 @@
-//! CoW `MemVfs` overlay engine, incremental path confinement, and capacity accounting.
+//! CoW `MemVfs` overlay engine, incremental path confinement, RO mounts, and quota accounting.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +8,7 @@ use crate::memvfs::{
     ERRNO_NAMETOOLONG, ERRNO_NOENT, ERRNO_NOTDIR, MAX_VFS_DEPTH, MAX_VFS_NAME_LEN,
     MAX_VFS_PATH_LEN,
 };
+use crate::policy::CompiledPathQuota;
 use crate::BoxError;
 
 #[derive(Clone, Debug)]
@@ -57,11 +58,27 @@ pub struct MemVfs {
     pub(crate) max_bytes: usize,
     pub(crate) max_inodes: u32,
     pub(crate) quota_exceeded: bool,
+    pub(crate) read_only_mounts: Vec<String>,
+    pub(crate) path_quotas: Vec<CompiledPathQuota>,
+    pub(crate) total_glob_pattern_bytes: u64,
+    pub(crate) rule_usage: Vec<(usize, u32)>,
+    pub(crate) overlay_rule_masks: BTreeMap<String, u64>,
 }
 
 impl MemVfs {
     /// Construct a new copy-on-write `MemVfs` layered over `base` under hard byte and inode caps.
     pub fn new(base: &MemTree, max_bytes: usize, max_inodes: u32) -> Self {
+        Self::new_with_capabilities(base, max_bytes, max_inodes, Vec::new(), Vec::new(), 0)
+    }
+
+    pub(crate) fn new_with_capabilities(
+        base: &MemTree,
+        max_bytes: usize,
+        max_inodes: u32,
+        read_only_mounts: Vec<String>,
+        path_quotas: Vec<CompiledPathQuota>,
+        total_glob_pattern_bytes: u64,
+    ) -> Self {
         let mut fds = BTreeMap::new();
         fds.insert(
             3,
@@ -69,6 +86,19 @@ impl MemVfs {
                 path: String::new(),
             },
         );
+        let mut rule_usage = vec![(0usize, 0u32); path_quotas.len()];
+        if !path_quotas.is_empty() {
+            for key in base.nodes.keys() {
+                if key.is_empty() {
+                    continue;
+                }
+                for (idx, rule) in path_quotas.iter().enumerate() {
+                    if rule.glob.matches(key) {
+                        rule_usage[idx].1 = rule_usage[idx].1.saturating_add(1);
+                    }
+                }
+            }
+        }
         Self {
             active_inodes: base.nodes.len(),
             base: base.clone(),
@@ -79,6 +109,11 @@ impl MemVfs {
             max_bytes,
             max_inodes,
             quota_exceeded: false,
+            read_only_mounts,
+            path_quotas,
+            total_glob_pattern_bytes,
+            rule_usage,
+            overlay_rule_masks: BTreeMap::new(),
         }
     }
 
@@ -108,7 +143,144 @@ impl MemVfs {
         self.active_inodes
     }
 
-    /// Create a directory at `path` under the configured byte and inode quotas.
+    /// Returns `true` if `canonical_path` is protected by any declared read-only mount
+    /// on an exact path or `/` component boundary.
+    pub(crate) fn is_read_only(&self, canonical_path: &str) -> bool {
+        self.read_only_mounts.iter().any(|mount| {
+            mount.is_empty()
+                || canonical_path == mount
+                || canonical_path
+                    .strip_prefix(mount.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Returns `true` if `canonical_dir` is an ancestor of (or equal to) any declared RO mount.
+    pub(crate) fn is_ancestor_of_ro_mount(&self, canonical_dir: &str) -> bool {
+        self.read_only_mounts.iter().any(|mount| {
+            mount.is_empty()
+                || mount == canonical_dir
+                || mount
+                    .strip_prefix(canonical_dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Deterministic host fuel to charge before first-time glob rule evaluation on `path`
+    /// (`0` when `path_quotas` is empty or `path`'s `u64` rule bitmask is already cached).
+    ///
+    /// Scales with both path length and total compiled pattern length (F2).
+    pub(crate) fn glob_match_fuel_if_uncached(&self, path: &str) -> u64 {
+        if self.path_quotas.is_empty() || self.overlay_rule_masks.contains_key(path) {
+            return 0;
+        }
+        let rules = self.path_quotas.len() as u64;
+        let path_term = (path.len() as u64 / 16).saturating_add(4);
+        let base_term = rules.saturating_mul(path_term);
+        let pattern_term = (self.total_glob_pattern_bytes / 4).saturating_add(
+            (path.len() as u64).saturating_mul(self.total_glob_pattern_bytes) / 256,
+        );
+        base_term.saturating_add(pattern_term).max(1)
+    }
+
+    /// Compute or retrieve the cached `u64` bitmask of matching `path_quotas` rules for `path`.
+    pub(crate) fn compute_rule_mask(&self, path: &str) -> u64 {
+        if self.path_quotas.is_empty() {
+            return 0;
+        }
+        if let Some(&mask) = self.overlay_rule_masks.get(path) {
+            return mask;
+        }
+        let mut mask = 0u64;
+        for (idx, rule) in self.path_quotas.iter().enumerate() {
+            if rule.glob.matches(path) {
+                mask |= 1u64 << idx;
+            }
+        }
+        mask
+    }
+
+    /// Validate all matching rules in `mask` atomically before mutation, returning the tightest
+    /// permitted total entry cost (`path.len() + file_cap`) across all matching rules.
+    pub(crate) fn check_path_quotas_and_headroom(
+        &mut self,
+        mask: u64,
+        old_cost: usize,
+        min_new_cost: usize,
+        is_new_inode: bool,
+    ) -> Result<usize, VfsQuotaTrap> {
+        let mut tightest_entry_cap = usize::MAX;
+        let mut rem = mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let rule = &self.path_quotas[idx];
+            if is_new_inode {
+                let desired = self.rule_usage[idx].1.saturating_add(1);
+                if desired > rule.max_inodes {
+                    self.quota_exceeded = true;
+                    return Err(VfsQuotaTrap::PathInodes {
+                        rule_index: idx,
+                        desired,
+                        max: rule.max_inodes,
+                    });
+                }
+            }
+            let rule_other = self.rule_usage[idx].0.saturating_sub(old_cost);
+            let desired_bytes = rule_other.saturating_add(min_new_cost);
+            if desired_bytes > rule.max_bytes {
+                self.quota_exceeded = true;
+                return Err(VfsQuotaTrap::PathBytes {
+                    rule_index: idx,
+                    desired: desired_bytes,
+                    max: rule.max_bytes,
+                });
+            }
+            tightest_entry_cap = tightest_entry_cap.min(rule.max_bytes - rule_other);
+        }
+        Ok(tightest_entry_cap)
+    }
+
+    /// Commit updated overlay byte & inode counts to all matching rules in `mask`, maintaining
+    /// the bounded `overlay_rule_masks` cache (`len <= overlay.len()`).
+    pub(crate) fn commit_path_usage(
+        &mut self,
+        path: &str,
+        mask: u64,
+        old_cost: usize,
+        new_cost: usize,
+        inode_delta: i32,
+        keep_in_overlay: bool,
+    ) {
+        if self.path_quotas.is_empty() {
+            return;
+        }
+        let mut rem = mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            self.rule_usage[idx].0 = self.rule_usage[idx]
+                .0
+                .saturating_sub(old_cost)
+                .saturating_add(new_cost);
+            if inode_delta > 0 {
+                self.rule_usage[idx].1 = self.rule_usage[idx].1.saturating_add(inode_delta as u32);
+            } else if inode_delta < 0 {
+                self.rule_usage[idx].1 = self.rule_usage[idx]
+                    .1
+                    .saturating_sub(inode_delta.unsigned_abs());
+            }
+        }
+        if keep_in_overlay {
+            if !self.overlay_rule_masks.contains_key(path) {
+                self.overlay_rule_masks.insert(path.to_owned(), mask);
+            }
+        } else {
+            self.overlay_rule_masks.remove(path);
+        }
+    }
+
+    /// Create a directory at `path` under the configured byte, inode, and capability quotas.
     pub fn create_dir_path(&mut self, path: &str) -> Result<(), BoxError> {
         let norm = sanitize_tree_path(path)?;
         if norm.is_empty() {
@@ -118,6 +290,9 @@ impl MemVfs {
             return Err(
                 format!("reserved `.wh.` whiteout path component forbidden: `{norm}`").into(),
             );
+        }
+        if self.is_read_only(&norm) {
+            return Err(format!("path `{norm}` is on a read-only mount").into());
         }
         if self.kind_at(&norm).is_some() {
             return Err(format!("path `{norm}` already exists").into());
@@ -140,15 +315,19 @@ impl MemVfs {
                 max: self.max_bytes,
             }));
         }
-        self.overlay.insert(norm, OverlayNode::Dir);
+        let mask = self.compute_rule_mask(&norm);
+        let _ = self.check_path_quotas_and_headroom(mask, old_cost, norm.len(), is_new)?;
+        let new_cost = norm.len();
+        self.overlay.insert(norm.clone(), OverlayNode::Dir);
         self.overlay_bytes = desired;
         if is_new {
             self.active_inodes += 1;
         }
+        self.commit_path_usage(&norm, mask, old_cost, new_cost, i32::from(is_new), true);
         Ok(())
     }
 
-    /// Create or overwrite a regular file at `path` under the configured byte and inode quotas.
+    /// Create or overwrite a regular file at `path` under the configured byte, inode, and capability quotas.
     pub fn write_file_path(&mut self, path: &str, bytes: &[u8]) -> Result<(), BoxError> {
         let norm = sanitize_tree_path(path)?;
         if norm.is_empty() {
@@ -158,6 +337,9 @@ impl MemVfs {
             return Err(
                 format!("reserved `.wh.` whiteout path component forbidden: `{norm}`").into(),
             );
+        }
+        if self.is_read_only(&norm) {
+            return Err(format!("path `{norm}` is on a read-only mount").into());
         }
         match self.kind_at(&norm) {
             Some(NodeKind::Dir) => return Err(format!("path `{norm}` is a directory").into()),
@@ -332,9 +514,8 @@ impl MemVfs {
         let is_new_inode = self.kind_at(path).is_none();
         let old_cost = self.entry_cost(path);
         let other_bytes = self.overlay_bytes.saturating_sub(old_cost);
-        let min_needed = other_bytes
-            .saturating_add(path.len())
-            .saturating_add(new_len);
+        let min_entry_cost = path.len().saturating_add(new_len);
+        let min_needed = other_bytes.saturating_add(min_entry_cost);
         if min_needed > self.max_bytes {
             self.quota_exceeded = true;
             return Err(VfsQuotaTrap::Bytes {
@@ -342,9 +523,14 @@ impl MemVfs {
                 max: self.max_bytes,
             });
         }
-        let max_file_cap = self.max_bytes - other_bytes - path.len();
+        let mask = self.compute_rule_mask(path);
+        let rule_entry_cap =
+            self.check_path_quotas_and_headroom(mask, old_cost, min_entry_cost, is_new_inode)?;
+        let global_file_cap = self.max_bytes - other_bytes - path.len();
+        let rule_file_cap = rule_entry_cap.saturating_sub(path.len());
+        let max_file_cap = global_file_cap.min(rule_file_cap);
 
-        if !matches!(self.overlay.get(path), Some(OverlayNode::File(_))) {
+        let new_cost = if !matches!(self.overlay.get(path), Some(OverlayNode::File(_))) {
             let mut init = Vec::with_capacity(new_len);
             if let Some(MemNode::File(b)) = self.base.nodes.get(path) {
                 if !matches!(self.overlay.get(path), Some(OverlayNode::Deleted)) {
@@ -353,13 +539,14 @@ impl MemVfs {
                 }
             }
             init.resize(new_len, 0);
-            let new_cost = path.len().saturating_add(init.capacity());
+            let cost = path.len().saturating_add(init.capacity());
             self.overlay
                 .insert(path.to_string(), OverlayNode::File(init));
-            self.overlay_bytes = other_bytes.saturating_add(new_cost);
+            self.overlay_bytes = other_bytes.saturating_add(cost);
             if is_new_inode {
                 self.active_inodes += 1;
             }
+            cost
         } else if let Some(OverlayNode::File(v)) = self.overlay.get_mut(path) {
             if new_len == 0 {
                 *v = Vec::new();
@@ -375,9 +562,21 @@ impl MemVfs {
                 }
                 v.resize(new_len, 0);
             }
-            let new_cost = path.len().saturating_add(v.capacity());
-            self.overlay_bytes = other_bytes.saturating_add(new_cost);
-        }
+            let cost = path.len().saturating_add(v.capacity());
+            self.overlay_bytes = other_bytes.saturating_add(cost);
+            cost
+        } else {
+            unreachable!()
+        };
+
+        self.commit_path_usage(
+            path,
+            mask,
+            old_cost,
+            new_cost,
+            i32::from(is_new_inode),
+            true,
+        );
         Ok(())
     }
 
