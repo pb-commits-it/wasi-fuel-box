@@ -10,8 +10,8 @@ use wasmtime::{Engine, Store, UpdateDeadline};
 
 use crate::memvfs_ops::MemVfs;
 use crate::{
-    BoxError, ExecReceipt, MemTree, SandboxPolicy, SandboxStoreState, TerminationReason,
-    RECEIPT_SCHEMA_V1,
+    BoxError, ExecReceipt, MemTree, SandboxPolicy, SandboxStoreState, TerminationReason, TrapClass,
+    VfsDiffCounts, RECEIPT_SCHEMA_V1,
 };
 
 /// Default background epoch ticker cadence in milliseconds (`5 ms`).
@@ -218,9 +218,13 @@ pub(crate) fn zero_budget_receipt(ro_tree: &MemTree, policy: &SandboxPolicy) -> 
         schema: RECEIPT_SCHEMA_V1,
         exit_code: -1,
         termination: TerminationReason::WallTimeExceeded,
+        trap_class: TrapClass::WallTimeExceeded,
+        fuel_budget: policy.fuel_budget,
         fuel_consumed: 0,
         peak_memory_bytes: 0,
         vfs_bytes_written: 0,
+        vfs_inodes_written: 0,
+        vfs_diff_counts: VfsDiffCounts::default(),
         stdout: Vec::new(),
         stderr: Vec::new(),
         vfs_diff_sha256: vfs.diff_tar_sha256(),

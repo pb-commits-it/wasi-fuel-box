@@ -80,8 +80,15 @@ enum Cmd {
         /// Explicitly opt in to loading an unkeyed local `WFBX\x01` precompiled native-code artifact.
         #[arg(long)]
         trust_precompiled: bool,
-        #[arg(long)]
+        /// Emit legacy v1 JSON receipt (`wasi-fuel-box/v1`) to stdout.
+        #[arg(long, conflicts_with = "receipt_json")]
         json: bool,
+        /// Emit canonical v2 `SandboxRunReceipt` JSON (`wasi-fuel-box/run-receipt/v2`) to stdout.
+        #[arg(long, conflicts_with = "json")]
+        receipt_json: bool,
+        /// Write canonical v2 `SandboxRunReceipt` JSON to a file while leaving guest stdout intact.
+        #[arg(long)]
+        receipt_out: Option<PathBuf>,
     },
     /// Execute a stream of JSONL sandbox jobs against a single warm `SnapshotPool`.
     BatchJsonl {
@@ -95,6 +102,9 @@ enum Cmd {
         /// Explicitly opt in to loading an unkeyed local `WFBX\x01` precompiled native-code artifact.
         #[arg(long)]
         trust_precompiled: bool,
+        /// Emit compact canonical v2 `SandboxRunReceipt` JSON objects instead of v1 receipts.
+        #[arg(long)]
+        receipt_v2: bool,
     },
     /// Execute all 15 hostile escape and DoS `.wasm` probes and verify containment.
     AdversarialCheck {
@@ -219,6 +229,8 @@ fn run_cli() -> anyhow::Result<bool> {
             hmac_key_file,
             trust_precompiled,
             json,
+            receipt_json,
+            receipt_out,
         } => {
             let blob = fs::read(&input)?;
             let capabilities = match policy_json {
@@ -270,7 +282,14 @@ fn run_cli() -> anyhow::Result<bool> {
                 eng.execute_with_vfs(&blob, &policy, &tree, &stdin)
                     .map_err(|e| anyhow::anyhow!("{e}"))?
             };
-            if json {
+            if let Some(out_path) = receipt_out {
+                let run_receipt = receipt.to_run_receipt();
+                fs::write(out_path, run_receipt.to_json_pretty()?)?;
+            }
+            if receipt_json {
+                let run_receipt = receipt.to_run_receipt();
+                println!("{}", run_receipt.to_json_pretty()?);
+            } else if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&format_receipt_json(&receipt))?
@@ -286,6 +305,7 @@ fn run_cli() -> anyhow::Result<bool> {
             pool_slots,
             hmac_key_file,
             trust_precompiled,
+            receipt_v2,
         } => {
             let blob = fs::read(&wfbx)?;
             let key = load_hmac_key(&hmac_key_file)?;
@@ -342,7 +362,11 @@ fn run_cli() -> anyhow::Result<bool> {
                 let r = pool
                     .execute(&pol, &tree, &stdin)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                println!("{}", serde_json::to_string(&format_receipt_json(&r))?);
+                if receipt_v2 {
+                    println!("{}", r.to_run_receipt().to_json()?);
+                } else {
+                    println!("{}", serde_json::to_string(&format_receipt_json(&r))?);
+                }
             }
             Ok(true)
         }

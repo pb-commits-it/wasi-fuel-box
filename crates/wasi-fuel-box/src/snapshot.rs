@@ -24,7 +24,7 @@ use crate::snapshot_wizer::compile_prewarmed_cwasm;
 pub use crate::snapshot_wizer::PREWARM_INIT_FUEL_BUDGET;
 use crate::{
     base_wasmtime_config, classify_outcome, BoxError, ExecReceipt, MemTree, MemVfs, SandboxPolicy,
-    SandboxStoreState, VfsDiff, RECEIPT_SCHEMA_V1,
+    SandboxRunReceipt, SandboxStoreState, VfsDiff, RECEIPT_SCHEMA_V1,
 };
 
 struct SlotSemaphore {
@@ -255,18 +255,25 @@ impl SnapshotPool {
         let fuel_consumed = policy
             .fuel_budget
             .saturating_sub(store.get_fuel().unwrap_or(0));
-        let (exit_code, termination) = classify_outcome(call_res, store.data());
+        let (exit_code, termination, trap_class) = classify_outcome(call_res, store.data());
         let state = store.into_data();
-        let vfs_diff_sha256 = state.vfs.diff_tar_sha256();
+        let (vfs_diff_counts, vfs_diff_sha256) = state.vfs.diff_counts_and_tar_sha256();
+        let vfs_inodes_written = vfs_diff_counts
+            .created
+            .saturating_add(vfs_diff_counts.modified);
         let vfs_bytes_written = state.vfs.resident_file_bytes();
 
         let receipt = ExecReceipt {
             schema: RECEIPT_SCHEMA_V1,
             exit_code,
             termination,
+            trap_class,
+            fuel_budget: policy.fuel_budget,
             fuel_consumed,
             peak_memory_bytes: state.limiter.peak_memory_bytes(),
             vfs_bytes_written,
+            vfs_inodes_written,
+            vfs_diff_counts,
             stdout: state.stdio.stdout,
             stderr: state.stdio.stderr,
             vfs_diff_sha256,
@@ -283,6 +290,17 @@ impl SnapshotPool {
     ) -> Result<ExecReceipt, BoxError> {
         let (receipt, _) = self.execute_internal(policy, ro_tree, stdin)?;
         Ok(receipt)
+    }
+
+    /// Execute one warm CoW pool run and return a canonical [`SandboxRunReceipt`] v2.
+    pub fn execute_run_receipt(
+        &self,
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<SandboxRunReceipt, BoxError> {
+        let (receipt, _) = self.execute_internal(policy, ro_tree, stdin)?;
+        Ok(receipt.to_run_receipt())
     }
 
     /// Execute one warm CoW pool run and return both the receipt and canonical [`VfsDiff`].

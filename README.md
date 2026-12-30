@@ -31,7 +31,7 @@ cargo run --release -p wasi-fuel-cli -- prewarm guest.wasm --wizer-init _initial
 cargo run --release -p wasi-fuel-cli -- run guest.wfbx --trust-precompiled \
   --fuel 10000000 --wall-timeout-ms 5000 --mem-mib 64 --vfs-mib 16 \
   --seed-hex 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
-  --json
+  --receipt-json
 
 # 3. Run the 15-probe escape & DoS containment suite
 cargo run --release -p wasi-fuel-cli -- adversarial-check --json
@@ -58,7 +58,8 @@ let policy = SandboxPolicy {
 
 let receipt = pool.execute(&policy, &ro_tree, b"")?;
 assert_eq!(receipt.termination, TerminationReason::Completed);
-println!("fuel={} diff_sha256={}", receipt.fuel_consumed, receipt.vfs_diff_hex());
+let v2_json = receipt.to_run_receipt().to_json_pretty()?;
+println!("fuel={} diff_sha256={}\n{v2_json}", receipt.fuel_consumed, receipt.vfs_diff_hex());
 ```
 
 ---

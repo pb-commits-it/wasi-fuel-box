@@ -11,6 +11,7 @@ use crate::memvfs::{
     ERRNO_MFILE, ERRNO_NOENT, ERRNO_NOTDIR, ERRNO_NOTEMPTY, ERRNO_ROFS, FDFLAGS_APPEND,
     MAX_OPEN_FDS, OFLAGS_CREAT, OFLAGS_DIRECTORY, OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
 };
+use crate::memvfs_diff::VfsDiffCounts;
 use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_ops::{MemVfs, NodeKind, OpenFd, OverlayNode};
 
@@ -281,11 +282,18 @@ impl MemVfs {
         Ok(Ok((0, scan_fuel)))
     }
 
-    pub(crate) fn diff_tar_sha256(&self) -> [u8; 32] {
+    pub(crate) fn diff_counts_and_tar_sha256(&self) -> (VfsDiffCounts, [u8; 32]) {
         let mut writer = HashWriter(Sha256::new());
-        if let Ok(diff) = self.diff_from_base() {
+        let counts = if let Ok(diff) = self.diff_from_base() {
             let _ = self.write_diff_tar_to(&diff, &mut writer, u32::MAX, false);
-        }
-        writer.0.finalize().into()
+            diff.counts
+        } else {
+            VfsDiffCounts::default()
+        };
+        (counts, writer.0.finalize().into())
+    }
+
+    pub(crate) fn diff_tar_sha256(&self) -> [u8; 32] {
+        self.diff_counts_and_tar_sha256().1
     }
 }

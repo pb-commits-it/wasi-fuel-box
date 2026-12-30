@@ -42,7 +42,10 @@ pub use policy::{
     MAX_ARGS_BYTES, MAX_ENV_BYTES, MAX_ENV_VARS, MAX_GLOB_LEN, MAX_GLOB_WILDCARDS,
     MAX_POLICY_PATH_QUOTAS, MAX_POLICY_RO_MOUNTS,
 };
-pub use receipt::{ExecReceipt, SandboxPolicy, TerminationReason, RECEIPT_SCHEMA_V1};
+pub use receipt::{
+    ExecReceipt, SandboxPolicy, SandboxRunReceipt, TerminationReason, TrapClass, RECEIPT_SCHEMA_V1,
+    RECEIPT_SCHEMA_V2,
+};
 pub use snapshot::SnapshotPool;
 use wasmtime::{Config, Engine, Linker, Module, Trap};
 
@@ -133,38 +136,101 @@ pub(crate) fn base_wasmtime_config() -> Config {
 pub(crate) fn classify_outcome(
     call_res: anyhow::Result<()>,
     state: &SandboxStoreState,
-) -> (i32, TerminationReason) {
+) -> (i32, TerminationReason, TrapClass) {
     let Err(err) = call_res else {
-        return (0, TerminationReason::Completed);
+        return (0, TerminationReason::Completed, TrapClass::None);
     };
     if let Some(exit) = err.downcast_ref::<ProcExitTrap>() {
-        return (exit.0, TerminationReason::Completed);
+        return (exit.0, TerminationReason::Completed, TrapClass::None);
     }
     if state.vfs.quota_exceeded || err.downcast_ref::<VfsQuotaTrap>().is_some() {
-        return (-1, TerminationReason::VfsQuotaExceeded);
+        return (
+            -1,
+            TerminationReason::VfsQuotaExceeded,
+            TrapClass::VfsQuotaExceeded,
+        );
     }
     if state.stdio.quota_exceeded || err.downcast_ref::<StdioQuotaTrap>().is_some() {
-        return (-1, TerminationReason::StdioQuotaExceeded);
+        return (
+            -1,
+            TerminationReason::StdioQuotaExceeded,
+            TrapClass::StdioQuotaExceeded,
+        );
     }
     if state.limiter.memory_exceeded() || err.downcast_ref::<MemoryLimitTrap>().is_some() {
-        return (-1, TerminationReason::MemoryLimitExceeded);
+        return (
+            -1,
+            TerminationReason::MemoryLimitExceeded,
+            TrapClass::MemoryLimitExceeded,
+        );
     }
-    if state.limiter.table_exceeded() {
-        if let Some(t) = err.downcast_ref::<TableLimitTrap>() {
-            return (-1, TerminationReason::GuestTrap(t.to_string()));
-        }
+    if state.limiter.table_exceeded() || err.downcast_ref::<TableLimitTrap>().is_some() {
+        let msg = err
+            .downcast_ref::<TableLimitTrap>()
+            .map_or_else(|| err.to_string(), ToString::to_string);
+        return (
+            -1,
+            TerminationReason::GuestTrap(msg),
+            TrapClass::TableLimitExceeded,
+        );
     }
     if let Some(trap) = err.downcast_ref::<Trap>() {
         return match *trap {
-            Trap::OutOfFuel => (-1, TerminationReason::OutOfFuel),
-            Trap::Interrupt => (-1, TerminationReason::WallTimeExceeded),
-            other => (-1, TerminationReason::GuestTrap(other.to_string())),
+            Trap::OutOfFuel => (-1, TerminationReason::OutOfFuel, TrapClass::OutOfFuel),
+            Trap::Interrupt => (
+                -1,
+                TerminationReason::WallTimeExceeded,
+                TrapClass::WallTimeExceeded,
+            ),
+            Trap::StackOverflow => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::StackOverflow,
+            ),
+            Trap::UnreachableCodeReached => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::Unreachable,
+            ),
+            Trap::MemoryOutOfBounds => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::MemoryOutOfBounds,
+            ),
+            Trap::IntegerOverflow => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::IntegerOverflow,
+            ),
+            Trap::IntegerDivisionByZero => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::IntegerDivideByZero,
+            ),
+            Trap::IndirectCallToNull | Trap::BadSignature => (
+                -1,
+                TerminationReason::GuestTrap(trap.to_string()),
+                TrapClass::IndirectCallTypeMismatch,
+            ),
+            other => (
+                -1,
+                TerminationReason::GuestTrap(other.to_string()),
+                TrapClass::GuestTrapOther,
+            ),
         };
     }
     if state.epoch_interrupted || err.downcast_ref::<EpochDeadlineTrap>().is_some() {
-        return (-1, TerminationReason::WallTimeExceeded);
+        return (
+            -1,
+            TerminationReason::WallTimeExceeded,
+            TrapClass::WallTimeExceeded,
+        );
     }
-    (-1, TerminationReason::GuestTrap(err.to_string()))
+    (
+        -1,
+        TerminationReason::GuestTrap(err.to_string()),
+        TrapClass::GuestTrapOther,
+    )
 }
 
 /// Deterministic Wasmtime execution engine enforcing fuel, epoch wall-time preemption, clocks,
@@ -257,18 +323,25 @@ impl SandboxEngine {
         let fuel_consumed = policy
             .fuel_budget
             .saturating_sub(store.get_fuel().unwrap_or(0));
-        let (exit_code, termination) = classify_outcome(call_res, store.data());
+        let (exit_code, termination, trap_class) = classify_outcome(call_res, store.data());
         let state = store.into_data();
-        let vfs_diff_sha256 = state.vfs.diff_tar_sha256();
+        let (vfs_diff_counts, vfs_diff_sha256) = state.vfs.diff_counts_and_tar_sha256();
+        let vfs_inodes_written = vfs_diff_counts
+            .created
+            .saturating_add(vfs_diff_counts.modified);
         let vfs_bytes_written = state.vfs.resident_file_bytes();
 
         let receipt = ExecReceipt {
             schema: RECEIPT_SCHEMA_V1,
             exit_code,
             termination,
+            trap_class,
+            fuel_budget: policy.fuel_budget,
             fuel_consumed,
             peak_memory_bytes: state.limiter.peak_memory_bytes(),
             vfs_bytes_written,
+            vfs_inodes_written,
+            vfs_diff_counts,
             stdout: state.stdio.stdout,
             stderr: state.stdio.stderr,
             vfs_diff_sha256,
@@ -286,6 +359,18 @@ impl SandboxEngine {
     ) -> Result<ExecReceipt, BoxError> {
         let (receipt, _) = self.execute_internal(wasm_or_wat, policy, ro_tree, stdin)?;
         Ok(receipt)
+    }
+
+    /// Compile and execute a `.wasm` or `.wat` module and return a canonical [`SandboxRunReceipt`] v2.
+    pub fn execute_run_receipt(
+        &self,
+        wasm_or_wat: &[u8],
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+    ) -> Result<SandboxRunReceipt, BoxError> {
+        let (receipt, _) = self.execute_internal(wasm_or_wat, policy, ro_tree, stdin)?;
+        Ok(receipt.to_run_receipt())
     }
 
     /// Compile and execute a `.wasm` or `.wat` module and return both the receipt and canonical [`VfsDiff`].
