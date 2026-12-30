@@ -3,6 +3,7 @@
 use wasmtime::{Caller, Extern, Memory, Trap};
 
 use crate::determinism::ERRNO_FAULT;
+use crate::SandboxStoreState;
 
 pub(crate) fn guest_memory<T>(caller: &mut Caller<'_, T>) -> Result<Memory, i32> {
     match caller.get_export("memory") {
@@ -11,7 +12,10 @@ pub(crate) fn guest_memory<T>(caller: &mut Caller<'_, T>) -> Result<Memory, i32>
     }
 }
 
-pub(crate) fn charge_host_fuel<T>(caller: &mut Caller<'_, T>, units: u64) -> anyhow::Result<()> {
+pub(crate) fn charge_host_fuel(
+    caller: &mut Caller<'_, SandboxStoreState>,
+    units: u64,
+) -> anyhow::Result<()> {
     if let Ok(rem) = caller.get_fuel() {
         let cost = units.max(1);
         if rem < cost {
@@ -20,7 +24,7 @@ pub(crate) fn charge_host_fuel<T>(caller: &mut Caller<'_, T>, units: u64) -> any
         }
         let _ = caller.set_fuel(rem - cost);
     }
-    Ok(())
+    caller.data_mut().check_epoch()
 }
 
 pub(crate) fn read_bytes<'a, T>(

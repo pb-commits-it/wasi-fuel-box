@@ -12,9 +12,10 @@ use std::sync::{Condvar, Mutex};
 
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
-    PoolingAllocationConfig, Precompiled, Store,
+    PoolingAllocationConfig, Precompiled,
 };
 
+use crate::epoch::{build_sandbox_store, zero_budget_receipt, EpochMode, EpochRuntime};
 use crate::snapshot_wire::{
     encode_wfbx, verify_wfbx, POOL_MAX_MEMORY_BYTES, POOL_MAX_TABLE_ELEMENTS,
 };
@@ -87,6 +88,7 @@ pub struct SnapshotPool {
     engine: Engine,
     instance_pre: InstancePre<SandboxStoreState>,
     sem: SlotSemaphore,
+    epoch: EpochRuntime,
 }
 
 impl SnapshotPool {
@@ -124,7 +126,16 @@ impl SnapshotPool {
     /// `from_verified_wfbx`; compile untrusted `.wasm` via [`crate::SandboxEngine`] /
     /// [`Self::prewarm_wasm`], or require a 32-byte key via [`Self::from_authenticated_wfbx`].
     pub fn from_verified_wfbx(wfbx_bytes: &[u8], pool_slots: u32) -> Result<Self, BoxError> {
-        Self::load_internal(wfbx_bytes, pool_slots, None)
+        Self::from_verified_wfbx_with_epoch_mode(wfbx_bytes, pool_slots, EpochMode::default())
+    }
+
+    /// Verify a locally produced `WFBX\x01` envelope and configure an explicit [`EpochMode`].
+    pub fn from_verified_wfbx_with_epoch_mode(
+        wfbx_bytes: &[u8],
+        pool_slots: u32,
+        mode: EpochMode,
+    ) -> Result<Self, BoxError> {
+        Self::load_internal(wfbx_bytes, pool_slots, None, mode)
     }
 
     /// Verify a keyed `HMAC-SHA256` `WFBX\x02` envelope prior to `Module::deserialize`.
@@ -133,7 +144,12 @@ impl SnapshotPool {
         pool_slots: u32,
         hmac_key: &[u8; 32],
     ) -> Result<Self, BoxError> {
-        Self::load_internal(wfbx_bytes, pool_slots, Some(hmac_key))
+        Self::from_authenticated_wfbx_with_epoch_mode(
+            wfbx_bytes,
+            pool_slots,
+            hmac_key,
+            EpochMode::default(),
+        )
     }
 
     /// Verify a keyed `HMAC-SHA256` `WFBX\x02` envelope prior to `Module::deserialize`.
@@ -142,14 +158,36 @@ impl SnapshotPool {
         pool_slots: u32,
         hmac_key: &[u8; 32],
     ) -> Result<Self, BoxError> {
-        Self::load_internal(wfbx_bytes, pool_slots, Some(hmac_key))
+        Self::from_authenticated_wfbx_with_epoch_mode(
+            wfbx_bytes,
+            pool_slots,
+            hmac_key,
+            EpochMode::default(),
+        )
+    }
+
+    /// Verify a keyed `HMAC-SHA256` `WFBX\x02` envelope and configure an explicit [`EpochMode`].
+    pub fn from_authenticated_wfbx_with_epoch_mode(
+        wfbx_bytes: &[u8],
+        pool_slots: u32,
+        hmac_key: &[u8; 32],
+        mode: EpochMode,
+    ) -> Result<Self, BoxError> {
+        Self::load_internal(wfbx_bytes, pool_slots, Some(hmac_key), mode)
+    }
+
+    /// Advance the pool engine epoch counter by one tick (for [`EpochMode::Manual`] preemption).
+    pub fn increment_epoch(&self) {
+        self.epoch.increment_epoch();
     }
 
     fn load_internal(
         wfbx_bytes: &[u8],
         pool_slots: u32,
         hmac_key: Option<&[u8; 32]>,
+        mode: EpochMode,
     ) -> Result<Self, BoxError> {
+        mode.validate()?;
         let slots = pool_slots.max(1);
         let raw_cwasm = verify_wfbx(wfbx_bytes, hmac_key)?;
         let mut aligned_buf = Vec::with_capacity(raw_cwasm.len() + 8);
@@ -169,10 +207,12 @@ impl SnapshotPool {
         let mut linker = Linker::new(&engine);
         crate::wasi_p1::add_wasi_preview1(&mut linker)?;
         let instance_pre = linker.instantiate_pre(&module)?;
+        let epoch = EpochRuntime::new(&engine, mode)?;
         Ok(Self {
             engine,
             instance_pre,
             sem: SlotSemaphore::new(slots),
+            epoch,
         })
     }
 
@@ -190,10 +230,12 @@ impl SnapshotPool {
             )
             .into());
         }
+        let deadline = self.epoch.resolve_deadline_ticks(policy)?;
+        if deadline == Some(0) {
+            return Ok(zero_budget_receipt(ro_tree, policy));
+        }
         let _permit = self.sem.acquire();
-        let mut store = Store::new(&self.engine, SandboxStoreState::new(policy, ro_tree, stdin));
-        store.limiter(|s| &mut s.limiter);
-        store.set_fuel(policy.fuel_budget)?;
+        let mut store = build_sandbox_store(&self.engine, &self.epoch, policy, ro_tree, stdin)?;
 
         let call_res = self.instance_pre.instantiate(&mut store).and_then(|inst| {
             if let Some(mem) = inst.get_memory(&mut store, "memory") {

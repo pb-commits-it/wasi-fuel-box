@@ -1,6 +1,7 @@
 //! CoW `MemVfs` `path_open`, read/write/dir/unlink operations, and tar SHA-256 diff.
 
 use std::io::Write;
+use std::sync::atomic::AtomicU64;
 
 use sha2::{Digest, Sha256};
 
@@ -10,6 +11,7 @@ use crate::memvfs::{
     ERRNO_NOTDIR, ERRNO_NOTEMPTY, FDFLAGS_APPEND, MAX_OPEN_FDS, OFLAGS_CREAT, OFLAGS_DIRECTORY,
     OFLAGS_EXCL, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
 };
+use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_ops::{MemVfs, NodeKind, OpenFd, OverlayNode};
 
 struct HashWriter(Sha256);
@@ -195,7 +197,8 @@ impl MemVfs {
         path: String,
         want_dir: bool,
         avail_fuel: u64,
-    ) -> Result<Result<(i32, u64), ()>, VfsQuotaTrap> {
+        epoch_check: Option<(&AtomicU64, u64)>,
+    ) -> Result<Result<(i32, u64), DirScanStop>, VfsQuotaTrap> {
         if path.is_empty() {
             return Ok(Ok((ERRNO_NOTCAPABLE, 1)));
         }
@@ -206,10 +209,11 @@ impl MemVfs {
             Some(NodeKind::Dir) if !want_dir => return Ok(Ok((ERRNO_ISDIR, 1))),
             Some(NodeKind::File(_)) if want_dir => return Ok(Ok((ERRNO_NOTDIR, 1))),
             Some(NodeKind::Dir) => {
-                let (has_child, used) = match self.dir_has_live_child(&path, avail_fuel) {
-                    Ok(v) => v,
-                    Err(()) => return Ok(Err(())),
-                };
+                let (has_child, used) =
+                    match self.dir_has_live_child(&path, avail_fuel, epoch_check) {
+                        Ok(v) => v,
+                        Err(stop) => return Ok(Err(stop)),
+                    };
                 scan_fuel = used;
                 if has_child {
                     return Ok(Ok((ERRNO_NOTEMPTY, scan_fuel)));

@@ -3,10 +3,12 @@
 use wasmtime::{Caller, Linker, Memory, Trap};
 
 use crate::determinism::{ERRNO_BADF, ERRNO_FAULT, ERRNO_INVAL, ERRNO_NOTCAPABLE, ERRNO_SUCCESS};
+use crate::epoch::EpochDeadlineTrap;
 use crate::guest_mem::{charge_host_fuel, guest_memory, write_bytes, write_u32};
 use crate::memvfs::{
     OpenFd, ERRNO_LOOP, ERRNO_NOENT, ERRNO_NOTDIR, OFLAGS_CREAT, OFLAGS_TRUNC, RIGHTS_FD_WRITE,
 };
+use crate::memvfs_dir::DirScanStop;
 use crate::memvfs_io::path_ino;
 use crate::memvfs_ops::{NodeKind, OverlayNode};
 use crate::wasi_p1::WASI_MODULE;
@@ -138,19 +140,28 @@ pub(crate) fn register_dir_ops(
                 charge_host_fuel(&mut c, (freed_cap as u64 / 64).saturating_add(1))?;
             }
             let avail = c.get_fuel().unwrap_or(u64::MAX);
-            match c
-                .data_mut()
-                .vfs
-                .unlink_resolved(resolved, false, avail)
-                .map_err(anyhow::Error::new)?
-            {
+            let unlink_res = {
+                let state = c.data_mut();
+                let epoch_check = state
+                    .epoch_deadline_abs
+                    .map(|d| (state.epoch_counter.as_ref(), d));
+                state
+                    .vfs
+                    .unlink_resolved(resolved, false, avail, epoch_check)
+                    .map_err(anyhow::Error::new)?
+            };
+            match unlink_res {
                 Ok((rc, used)) => {
                     charge_host_fuel(&mut c, used)?;
                     Ok(rc)
                 }
-                Err(()) => {
+                Err(DirScanStop::OutOfFuel) => {
                     let _ = c.set_fuel(0);
                     Err(anyhow::Error::new(Trap::OutOfFuel))
+                }
+                Err(DirScanStop::EpochExpired) => {
+                    c.data_mut().epoch_interrupted = true;
+                    Err(anyhow::Error::new(EpochDeadlineTrap))
                 }
             }
         },
@@ -177,19 +188,28 @@ pub(crate) fn register_dir_ops(
                 Err(code) => return Ok(code),
             };
             let avail = c.get_fuel().unwrap_or(u64::MAX);
-            match c
-                .data_mut()
-                .vfs
-                .unlink_resolved(resolved, true, avail)
-                .map_err(anyhow::Error::new)?
-            {
+            let unlink_res = {
+                let state = c.data_mut();
+                let epoch_check = state
+                    .epoch_deadline_abs
+                    .map(|d| (state.epoch_counter.as_ref(), d));
+                state
+                    .vfs
+                    .unlink_resolved(resolved, true, avail, epoch_check)
+                    .map_err(anyhow::Error::new)?
+            };
+            match unlink_res {
                 Ok((rc, used)) => {
                     charge_host_fuel(&mut c, used)?;
                     Ok(rc)
                 }
-                Err(()) => {
+                Err(DirScanStop::OutOfFuel) => {
                     let _ = c.set_fuel(0);
                     Err(anyhow::Error::new(Trap::OutOfFuel))
+                }
+                Err(DirScanStop::EpochExpired) => {
+                    c.data_mut().epoch_interrupted = true;
+                    Err(anyhow::Error::new(EpochDeadlineTrap))
                 }
             }
         },
@@ -262,11 +282,24 @@ pub(crate) fn register_dir_ops(
                 None => return Ok(ERRNO_BADF),
             };
             let avail = c.get_fuel().unwrap_or(u64::MAX);
-            let (out, used) = match c.data().vfs.readdir_metered(&dir_path, start, cap, avail) {
+            let readdir_res = {
+                let state = c.data();
+                let epoch_check = state
+                    .epoch_deadline_abs
+                    .map(|d| (state.epoch_counter.as_ref(), d));
+                state
+                    .vfs
+                    .readdir_metered(&dir_path, start, cap, avail, epoch_check)
+            };
+            let (out, used) = match readdir_res {
                 Ok(v) => v,
-                Err(()) => {
+                Err(DirScanStop::OutOfFuel) => {
                     let _ = c.set_fuel(0);
                     return Err(anyhow::Error::new(Trap::OutOfFuel));
+                }
+                Err(DirScanStop::EpochExpired) => {
+                    c.data_mut().epoch_interrupted = true;
+                    return Err(anyhow::Error::new(EpochDeadlineTrap));
                 }
             };
             charge_host_fuel(&mut c, used)?;

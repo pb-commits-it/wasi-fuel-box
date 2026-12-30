@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use crate::epoch::DEFAULT_WALL_TIME_BUDGET_MS;
+
 /// Canonical schema version tag emitted in every [`ExecReceipt`].
 pub const RECEIPT_SCHEMA_V1: &str = "wasi-fuel-box/v1";
 
@@ -31,6 +33,12 @@ pub struct SandboxPolicy {
     pub clock_epoch_ns: u64,
     pub clock_step_ns: u64,
     pub rng_seed: [u8; 32],
+    /// Optional wall-clock execution budget in milliseconds (`Some(5_000)` by default; `None` disables
+    /// wall-clock preemption for pure fuel-bounded replay determinism; `Some(0)` fails closed immediately).
+    pub wall_time_budget_ms: Option<u64>,
+    /// Optional deterministic epoch tick deadline overriding `wall_time_budget_ms` (must be
+    /// `<= MAX_EPOCH_DEADLINE_TICKS`; useful with [`crate::EpochMode::Manual`]).
+    pub epoch_deadline_ticks: Option<u64>,
 }
 
 impl Default for SandboxPolicy {
@@ -45,6 +53,8 @@ impl Default for SandboxPolicy {
             clock_epoch_ns: 1_700_000_000_000_000_000,
             clock_step_ns: 1_000,
             rng_seed: [0u8; 32],
+            wall_time_budget_ms: Some(DEFAULT_WALL_TIME_BUDGET_MS),
+            epoch_deadline_ticks: None,
         }
     }
 }
@@ -55,6 +65,7 @@ impl Default for SandboxPolicy {
 pub enum TerminationReason {
     Completed,
     OutOfFuel,
+    WallTimeExceeded,
     MemoryLimitExceeded,
     VfsQuotaExceeded,
     StdioQuotaExceeded,

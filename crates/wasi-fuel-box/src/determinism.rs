@@ -203,10 +203,11 @@ impl StdioBuffers {
 mod tests {
     use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
     use chacha20::ChaCha20;
-    use wasmtime::{Engine, Linker, Module, Store};
+    use wasmtime::{Engine, Linker, Module};
 
     use super::{DeterministicRng, RNG_EPOCH_LIMIT_BYTES};
-    use crate::{base_wasmtime_config, wasi_p1, MemTree, SandboxPolicy, SandboxStoreState};
+    use crate::epoch::{build_sandbox_store, EpochMode, EpochRuntime};
+    use crate::{base_wasmtime_config, wasi_p1, MemTree, SandboxPolicy};
 
     #[test]
     fn fill_bytes_near_chacha20_exhaustion_does_not_panic() {
@@ -248,6 +249,9 @@ mod tests {
         .expect("valid wat");
 
         let engine = Engine::new(&base_wasmtime_config()).expect("engine");
+        let epoch = EpochRuntime::new(&engine, EpochMode::Manual).expect("manual epoch");
+        epoch.increment_epoch();
+        epoch.increment_epoch();
         let module = Module::new(&engine, &wasm).expect("module");
         let mut linker = Linker::new(&engine);
         wasi_p1::add_wasi_preview1(&mut linker).expect("add wasi");
@@ -255,14 +259,13 @@ mod tests {
         let policy = SandboxPolicy {
             fuel_budget: 1_000_000,
             rng_seed: [0x42; 32],
+            wall_time_budget_ms: None,
+            epoch_deadline_ticks: None,
             ..SandboxPolicy::default()
         };
-        let mut store = Store::new(
-            &engine,
-            SandboxStoreState::new(&policy, &MemTree::new(), &[]),
-        );
-        store.limiter(|s| &mut s.limiter);
-        store.set_fuel(policy.fuel_budget).expect("set fuel");
+        let mut store = build_sandbox_store(&engine, &epoch, &policy, &MemTree::new(), &[])
+            .expect("build sandbox store");
+        epoch.increment_epoch();
         store
             .data_mut()
             .rng

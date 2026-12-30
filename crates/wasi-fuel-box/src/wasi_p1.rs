@@ -123,13 +123,11 @@ pub(crate) fn add_wasi_preview1(linker: &mut Linker<SandboxStoreState>) -> anyho
             if end > mem.data_size(&c) {
                 return Ok(ERRNO_FAULT);
             }
-            if n > 0 {
-                charge_host_fuel(&mut c, n as u64 / 64)?;
-            }
             let mut scratch = [0u8; 4096];
             let mut pos = 0usize;
             while pos < n {
                 let chunk = (n - pos).min(scratch.len());
+                charge_host_fuel(&mut c, (chunk as u64 / 64).max(1))?;
                 c.data_mut().rng.fill_bytes(&mut scratch[..chunk]);
                 mem.data_mut(&mut c)[off + pos..off + pos + chunk]
                     .copy_from_slice(&scratch[..chunk]);

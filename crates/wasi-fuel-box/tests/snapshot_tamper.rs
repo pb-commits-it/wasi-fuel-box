@@ -276,3 +276,37 @@ fn wfbx_abi_version_matches_exact_cargo_pin_and_lockfile() {
         hdr.target_triple_ascii
     );
 }
+
+#[test]
+fn v1_engine_config_without_epoch_rejected_before_deserialize() {
+    use sha2::{Digest, Sha256};
+
+    let wasm = assemble_wat(WIZER_INIT_WAT).expect("valid wat");
+    let wfbx = SnapshotPool::prewarm_wasm(&wasm, Some("_initialize")).expect("prewarm");
+    let hdr = WfbxHeader::parse(&wfbx).expect("parse header");
+
+    // Compute exact v0.1 engine-config/v1 digest (lacking `,epoch=1`) and stamp it into the header.
+    let mut h = Sha256::new();
+    h.update(b"wasi-fuel-box/engine-config/v1|");
+    h.update(hdr.target_triple_ascii.as_bytes());
+    h.update(wasi_fuel_box::MAX_WASM_STACK_BYTES.to_le_bytes());
+    h.update((256usize * 1024 * 1024).to_le_bytes());
+    h.update(65_536usize.to_le_bytes());
+    h.update(
+        b"|fuel=1,nan_canon=1,threads=0,relaxed_simd=0,multi_mem=0,mem64=0,gc=0,funcref=0,custom_page=0,wide_arith=0,component=0",
+    );
+    let legacy_v1_cfg_sha: [u8; 32] = h.finalize().into();
+
+    let mut stale_v1 = wfbx.clone();
+    stale_v1[hdr.engine_config_sha256_offset..hdr.payload_sha256_offset]
+        .copy_from_slice(&legacy_v1_cfg_sha);
+
+    let err = match SnapshotPool::from_verified_wfbx(&stale_v1, 2) {
+        Ok(_) => panic!("stale v0.1 engine-config/v1 WFBX must fail closed before deserialize"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.downcast_ref::<WfbxVerifyError>(),
+        Some(&WfbxVerifyError::EngineConfigMismatch)
+    );
+}

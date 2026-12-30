@@ -272,3 +272,92 @@ fn cli_refuses_unauthenticated_or_disguised_wfbx_native_code() {
         "CLI must refuse unauthenticated WFBX\\x01 without --trust-precompiled or --hmac-key-file"
     );
 }
+
+#[test]
+fn cli_disable_wall_timeout_and_batch_jsonl_unknown_field_fail_closed() {
+    let wasm = fixture_builder::assemble_wat(r#"(module (func (export "_start")))"#).unwrap();
+    let wfbx = wasi_fuel_box::SnapshotPool::prewarm_wasm(&wasm, None).expect("prewarm");
+
+    let dir = PrivateTempDir::new("wfbx-cli-epoch");
+    let wasm_path = dir.path().join("ok.wasm");
+    let wfbx_path = dir.path().join("ok.wfbx");
+    std::fs::write(&wasm_path, &wasm).expect("write wasm");
+    std::fs::write(&wfbx_path, &wfbx).expect("write wfbx");
+
+    // 1. `--disable-wall-timeout` completes cleanly on both .wasm and .wfbx.
+    let out_wasm = cli_command()
+        .arg("run")
+        .arg(&wasm_path)
+        .args(["--disable-wall-timeout", "--json"])
+        .output()
+        .expect("run wasm --disable-wall-timeout");
+    assert!(
+        out_wasm.status.success(),
+        "run --disable-wall-timeout failed: {}",
+        String::from_utf8_lossy(&out_wasm.stderr)
+    );
+    let j_wasm: serde_json::Value = serde_json::from_slice(&out_wasm.stdout).expect("valid json");
+    assert_eq!(j_wasm["termination"], "completed");
+
+    // 2. `--wall-timeout-ms 0` fails closed with wall_time_exceeded and fuel_consumed == 0.
+    let out_zero = cli_command()
+        .arg("run")
+        .arg(&wfbx_path)
+        .args(["--trust-precompiled", "--wall-timeout-ms", "0", "--json"])
+        .output()
+        .expect("run wfbx --wall-timeout-ms 0");
+    assert!(out_zero.status.success());
+    let j_zero: serde_json::Value = serde_json::from_slice(&out_zero.stdout).expect("valid json");
+    assert_eq!(j_zero["termination"], "wall_time_exceeded");
+    assert_eq!(j_zero["fuel_consumed"], 0);
+
+    // 3. `batch-jsonl` with `disable_wall_timeout: true` succeeds.
+    let ok_jsonl = dir.path().join("ok.jsonl");
+    std::fs::write(&ok_jsonl, "{\"disable_wall_timeout\":true}\n").expect("write ok.jsonl");
+    let out_ok = cli_command()
+        .arg("batch-jsonl")
+        .arg(&wfbx_path)
+        .args(["--trust-precompiled", "--input"])
+        .arg(&ok_jsonl)
+        .output()
+        .expect("batch ok");
+    assert!(
+        out_ok.status.success(),
+        "batch-jsonl disable_wall_timeout failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let j_batch: serde_json::Value = serde_json::from_slice(&out_ok.stdout).expect("valid json");
+    assert_eq!(j_batch["termination"], "completed");
+
+    // 4. `batch-jsonl` with conflicting disable_wall_timeout + wall_time_budget_ms exits 2.
+    let conflict_jsonl = dir.path().join("conflict.jsonl");
+    std::fs::write(
+        &conflict_jsonl,
+        "{\"disable_wall_timeout\":true,\"wall_time_budget_ms\":100}\n",
+    )
+    .expect("write conflict.jsonl");
+    let out_conflict = cli_command()
+        .arg("batch-jsonl")
+        .arg(&wfbx_path)
+        .args(["--trust-precompiled", "--input"])
+        .arg(&conflict_jsonl)
+        .output()
+        .expect("batch conflict");
+    assert_eq!(out_conflict.status.code(), Some(2));
+
+    // 5. `batch-jsonl` with unknown/misspelled key exits 2 fail-closed (A1).
+    let bad_jsonl = dir.path().join("unknown_key.jsonl");
+    std::fs::write(&bad_jsonl, "{\"wall_timeout_ms_typo\":50}\n").expect("write bad.jsonl");
+    let out_bad = cli_command()
+        .arg("batch-jsonl")
+        .arg(&wfbx_path)
+        .args(["--trust-precompiled", "--input"])
+        .arg(&bad_jsonl)
+        .output()
+        .expect("batch bad");
+    assert_eq!(
+        out_bad.status.code(),
+        Some(2),
+        "batch-jsonl must reject unknown keys fail-closed with exit code 2"
+    );
+}

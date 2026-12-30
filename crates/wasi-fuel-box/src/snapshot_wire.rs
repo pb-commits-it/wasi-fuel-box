@@ -113,13 +113,13 @@ pub(crate) fn current_abi_target_string() -> String {
 
 pub(crate) fn expected_engine_config_sha256() -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"wasi-fuel-box/engine-config/v1|");
+    h.update(b"wasi-fuel-box/engine-config/v2|");
     h.update(current_abi_target_string().as_bytes());
     h.update(MAX_WASM_STACK_BYTES.to_le_bytes());
     h.update(POOL_MAX_MEMORY_BYTES.to_le_bytes());
     h.update(POOL_MAX_TABLE_ELEMENTS.to_le_bytes());
     h.update(
-        b"|fuel=1,nan_canon=1,threads=0,relaxed_simd=0,multi_mem=0,mem64=0,gc=0,funcref=0,custom_page=0,wide_arith=0,component=0",
+        b"|fuel=1,nan_canon=1,threads=0,relaxed_simd=0,multi_mem=0,mem64=0,gc=0,funcref=0,custom_page=0,wide_arith=0,component=0,epoch=1",
     );
     h.finalize().into()
 }

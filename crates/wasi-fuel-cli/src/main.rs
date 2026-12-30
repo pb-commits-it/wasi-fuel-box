@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use wasi_fuel_box::adversarial::run_adversarial_suite;
 use wasi_fuel_box::snapshot::WfbxHeader;
-use wasi_fuel_box::{ExecReceipt, MemTree, SandboxEngine, SandboxPolicy, SnapshotPool};
+use wasi_fuel_box::{
+    ExecReceipt, MemTree, SandboxEngine, SandboxPolicy, SnapshotPool, DEFAULT_WALL_TIME_BUDGET_MS,
+};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +38,16 @@ enum Cmd {
         input: PathBuf,
         #[arg(long, default_value_t = 10_000_000)]
         fuel: u64,
+        /// Wall-clock preemption budget in milliseconds (`0` fails closed immediately).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_WALL_TIME_BUDGET_MS,
+            conflicts_with = "disable_wall_timeout"
+        )]
+        wall_timeout_ms: u64,
+        /// Explicitly disable wall-clock epoch preemption (pure fuel-bounded determinism).
+        #[arg(long, conflicts_with = "wall_timeout_ms")]
+        disable_wall_timeout: bool,
         #[arg(long, default_value_t = 64)]
         mem_mib: usize,
         #[arg(long, default_value_t = 16)]
@@ -88,8 +100,12 @@ enum Cmd {
 }
 
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct BatchJob {
     fuel_budget: Option<u64>,
+    wall_time_budget_ms: Option<u64>,
+    #[serde(default)]
+    disable_wall_timeout: bool,
     max_memory_bytes: Option<usize>,
     max_vfs_bytes: Option<usize>,
     rng_seed_hex: Option<String>,
@@ -182,6 +198,8 @@ fn run_cli() -> anyhow::Result<bool> {
         Cmd::Run {
             input,
             fuel,
+            wall_timeout_ms,
+            disable_wall_timeout,
             mem_mib,
             vfs_mib,
             max_inodes,
@@ -199,6 +217,11 @@ fn run_cli() -> anyhow::Result<bool> {
             let blob = fs::read(&input)?;
             let policy = SandboxPolicy {
                 fuel_budget: fuel,
+                wall_time_budget_ms: if disable_wall_timeout {
+                    None
+                } else {
+                    Some(wall_timeout_ms)
+                },
                 max_memory_bytes: mem_mib.saturating_mul(1024 * 1024),
                 max_vfs_bytes: vfs_mib.saturating_mul(1024 * 1024),
                 max_vfs_inodes: max_inodes,
@@ -269,9 +292,18 @@ fn run_cli() -> anyhow::Result<bool> {
                     continue;
                 }
                 let job: BatchJob = serde_json::from_str(&line)?;
+                anyhow::ensure!(
+                    !(job.disable_wall_timeout && job.wall_time_budget_ms.is_some()),
+                    "batch job cannot set both disable_wall_timeout=true and wall_time_budget_ms"
+                );
                 let mut pol = SandboxPolicy::default();
                 if let Some(f) = job.fuel_budget {
                     pol.fuel_budget = f;
+                }
+                if job.disable_wall_timeout {
+                    pol.wall_time_budget_ms = None;
+                } else if let Some(ms) = job.wall_time_budget_ms {
+                    pol.wall_time_budget_ms = Some(ms);
                 }
                 if let Some(m) = job.max_memory_bytes {
                     pol.max_memory_bytes = m;

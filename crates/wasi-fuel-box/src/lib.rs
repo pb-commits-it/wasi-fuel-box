@@ -3,6 +3,7 @@
 pub mod adversarial;
 pub(crate) mod adversarial_wat;
 pub mod determinism;
+pub mod epoch;
 pub(crate) mod guest_mem;
 pub mod limits;
 pub mod memvfs;
@@ -19,14 +20,21 @@ pub(crate) mod wasi_vfs_dir;
 pub(crate) mod wasi_vfs_paths;
 
 use std::error::Error;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use determinism::{DeterministicRng, ProcExitTrap, StdioBuffers, StdioQuotaTrap, VirtualClock};
+use epoch::{build_sandbox_store, zero_budget_receipt, EpochRuntime};
+pub use epoch::{
+    EpochDeadlineTrap, EpochMode, DEFAULT_EPOCH_TICK_MS, DEFAULT_WALL_TIME_BUDGET_MS,
+    MAX_EPOCH_DEADLINE_TICKS,
+};
 use limits::{MemoryLimitTrap, SandboxLimiter, TableLimitTrap};
 pub use memvfs::{MemTree, VfsQuotaTrap};
 use memvfs_ops::MemVfs;
 pub use receipt::{ExecReceipt, SandboxPolicy, TerminationReason, RECEIPT_SCHEMA_V1};
 pub use snapshot::SnapshotPool;
-use wasmtime::{Config, Engine, Linker, Module, Store, Trap};
+use wasmtime::{Config, Engine, Linker, Module, Trap};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -40,10 +48,19 @@ pub(crate) struct SandboxStoreState {
     pub(crate) stdio: StdioBuffers,
     pub(crate) vfs: MemVfs,
     pub(crate) epoch_ns: u64,
+    pub(crate) epoch_counter: Arc<AtomicU64>,
+    pub(crate) epoch_deadline_abs: Option<u64>,
+    pub(crate) epoch_interrupted: bool,
 }
 
 impl SandboxStoreState {
-    pub(crate) fn new(policy: &SandboxPolicy, ro_tree: &MemTree, stdin: &[u8]) -> Self {
+    pub(crate) fn new(
+        policy: &SandboxPolicy,
+        ro_tree: &MemTree,
+        stdin: &[u8],
+        epoch_counter: Arc<AtomicU64>,
+        epoch_deadline_abs: Option<u64>,
+    ) -> Self {
         Self {
             limiter: SandboxLimiter::new(policy.max_memory_bytes, policy.max_table_elements),
             clock: VirtualClock::new(policy.clock_epoch_ns, policy.clock_step_ns),
@@ -51,13 +68,27 @@ impl SandboxStoreState {
             stdio: StdioBuffers::new(stdin, policy.max_stdio_bytes),
             vfs: MemVfs::new(ro_tree, policy.max_vfs_bytes, policy.max_vfs_inodes),
             epoch_ns: policy.clock_epoch_ns,
+            epoch_counter,
+            epoch_deadline_abs,
+            epoch_interrupted: false,
         }
+    }
+
+    pub(crate) fn check_epoch(&mut self) -> anyhow::Result<()> {
+        if let Some(deadline) = self.epoch_deadline_abs {
+            if self.epoch_counter.load(Ordering::Acquire) >= deadline {
+                self.epoch_interrupted = true;
+                return Err(anyhow::Error::new(EpochDeadlineTrap));
+            }
+        }
+        Ok(())
     }
 }
 
 pub(crate) fn base_wasmtime_config() -> Config {
     let mut cfg = Config::new();
     cfg.consume_fuel(true)
+        .epoch_interruption(true)
         .cranelift_nan_canonicalization(true)
         .wasm_threads(false)
         .wasm_relaxed_simd(false)
@@ -104,25 +135,48 @@ pub(crate) fn classify_outcome(
     if let Some(trap) = err.downcast_ref::<Trap>() {
         return match *trap {
             Trap::OutOfFuel => (-1, TerminationReason::OutOfFuel),
+            Trap::Interrupt => (-1, TerminationReason::WallTimeExceeded),
             other => (-1, TerminationReason::GuestTrap(other.to_string())),
         };
+    }
+    if state.epoch_interrupted || err.downcast_ref::<EpochDeadlineTrap>().is_some() {
+        return (-1, TerminationReason::WallTimeExceeded);
     }
     (-1, TerminationReason::GuestTrap(err.to_string()))
 }
 
-/// Deterministic Wasmtime execution engine enforcing fuel, clocks, PRNG, MemVfs, and memory limits.
+/// Deterministic Wasmtime execution engine enforcing fuel, epoch wall-time preemption, clocks,
+/// PRNG, MemVfs, and memory limits.
 pub struct SandboxEngine {
     engine: Engine,
     linker: Linker<SandboxStoreState>,
+    epoch: EpochRuntime,
 }
 
 impl SandboxEngine {
-    /// Construct a new sandbox execution engine with hardened deterministic settings.
+    /// Construct a new sandbox execution engine with hardened deterministic settings and
+    /// default [`EpochMode::WallClock`] (`5 ms` tick cadence).
     pub fn new() -> Result<Self, BoxError> {
+        Self::new_with_epoch_mode(EpochMode::default())
+    }
+
+    /// Construct a new sandbox execution engine with an explicit [`EpochMode`].
+    pub fn new_with_epoch_mode(mode: EpochMode) -> Result<Self, BoxError> {
+        mode.validate()?;
         let engine = Engine::new(&base_wasmtime_config())?;
         let mut linker = Linker::new(&engine);
         wasi_p1::add_wasi_preview1(&mut linker)?;
-        Ok(Self { engine, linker })
+        let epoch = EpochRuntime::new(&engine, mode)?;
+        Ok(Self {
+            engine,
+            linker,
+            epoch,
+        })
+    }
+
+    /// Advance the engine epoch counter by one tick (for [`EpochMode::Manual`] deterministic preemption).
+    pub fn increment_epoch(&self) {
+        self.epoch.increment_epoch();
     }
 
     /// Compile and execute a `.wasm` or `.wat` module under `policy` with an empty VFS.
@@ -152,10 +206,13 @@ impl SandboxEngine {
         ro_tree: &MemTree,
         stdin: &[u8],
     ) -> Result<ExecReceipt, BoxError> {
+        let deadline = self.epoch.resolve_deadline_ticks(policy)?;
         let module = Module::new(&self.engine, wasm_or_wat)?;
-        let mut store = Store::new(&self.engine, SandboxStoreState::new(policy, ro_tree, stdin));
-        store.limiter(|s| &mut s.limiter);
-        store.set_fuel(policy.fuel_budget)?;
+        if deadline == Some(0) {
+            return Ok(zero_budget_receipt(ro_tree, policy));
+        }
+
+        let mut store = build_sandbox_store(&self.engine, &self.epoch, policy, ro_tree, stdin)?;
 
         let call_res = self
             .linker
