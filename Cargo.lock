@@ -759,7 +759,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fixture-builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "sha2",
@@ -2063,7 +2063,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasi-fuel-box"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chacha20",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "wasi-fuel-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

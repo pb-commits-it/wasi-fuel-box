@@ -248,8 +248,20 @@ fn offline_verify_script_exists_and_forbids_github_dir() {
         "scripts/verify.sh must pass --locked to cargo commands"
     );
     assert!(
+        text.contains("--offline"),
+        "scripts/verify.sh must pass --offline to cargo commands"
+    );
+    assert!(
         text.contains("all_contained"),
         "scripts/verify.sh must assert adversarial-check JSON all_contained == true"
+    );
+    assert!(
+        text.contains("wasi-fuel-box/run-receipt/v2"),
+        "scripts/verify.sh must verify v2 SandboxRunReceipt JSON end-to-end"
+    );
+    assert!(
+        text.contains("--disable-wall-timeout") && text.contains("--policy-json"),
+        "scripts/verify.sh must verify --disable-wall-timeout and fail-closed --policy-json"
     );
 }
 
@@ -300,14 +312,24 @@ fn readme_and_svgs_match_verified_claims_and_units() {
     let root = workspace_root();
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
 
-    // Decimal kB vs binary KiB alignment for recorded artifact byte lengths.
+    // Decimal kB vs binary KiB alignment for recorded v0.2 artifact byte lengths.
     assert!(
-        !readme.contains("80.7 KiB") && !readme.contains("484.0 KiB"),
-        "README.md must use decimal kB (not KiB) for 80.7 kB / 484.0 kB artifact sizes"
+        !readme.contains("80.7 KiB") && !readme.contains("529.2 KiB"),
+        "README.md must use decimal kB (not KiB) for 80.7 kB / 529.2 kB artifact sizes"
     );
     assert!(
-        readme.contains("80.7 kB") && readme.contains("484.0 kB"),
-        "README.md must report 80.7 kB and 484.0 kB artifact sizes"
+        readme.contains("80.7 kB") && readme.contains("529.2 kB"),
+        "README.md must report freshly measured 80.7 kB and 529.2 kB v0.2 artifact sizes"
+    );
+
+    // v0.2 feature & migration disclosures (incl. F3 vfs_diff_sha256 semantics change).
+    assert!(
+        readme.contains("wasi-fuel-box/run-receipt/v2")
+            && readme.contains("engine-config/v2")
+            && readme.contains("15 / 15")
+            && readme.contains("--disable-wall-timeout")
+            && readme.contains("no-op-elided"),
+        "README.md must document v0.2 receipt schema, engine-config/v2, 15/15 probes, --disable-wall-timeout, and vfs_diff_sha256 semantics change"
     );
 
     // Wizer dependency version accuracy (wizer 10.0.0, not stale 9.x).
@@ -359,6 +381,18 @@ fn readme_and_svgs_match_verified_claims_and_units() {
         assert!(
             svg.contains("<metadata>") && svg.contains("</metadata>"),
             "{rel} must include an XML-safe <metadata> provenance block"
+        );
+        assert!(
+            svg.contains("<version>0.2.0</version>") && svg.contains("REV: 0.2.0"),
+            "{rel} must report version 0.2.0"
+        );
+        assert!(
+            svg.contains("15 / 15"),
+            "{rel} must report the 15 / 15 adversarial containment matrix"
+        );
+        assert!(
+            svg.contains("SIL OFL 1.1"),
+            "{rel} metadata must record the SIL OFL 1.1 font-embedding notice rule"
         );
     }
 }
