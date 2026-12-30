@@ -1,0 +1,274 @@
+use std::fs::DirBuilder;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use wasi_fuel_box::adversarial::run_adversarial_suite;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> Self {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..128 {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = base.join(format!("{prefix}-{pid}-{seq}-{nanos}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create private temp dir: {err}"),
+            }
+        }
+        panic!("exhausted attempts creating private temp dir for `{prefix}`");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli_command() -> Command {
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1) {
+            let candidate: PathBuf = anc.join("wasi-fuel-box");
+            if candidate.is_file() {
+                return Command::new(candidate);
+            }
+        }
+    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut cmd = Command::new(cargo);
+    cmd.args(["run", "--locked", "--release", "-p", "wasi-fuel-cli", "--"]);
+    cmd
+}
+
+#[test]
+fn all_ten_adversarial_escape_and_dos_probes_are_contained() {
+    let report = run_adversarial_suite().expect("run adversarial suite");
+    assert_eq!(report.total, 10);
+    assert_eq!(report.passed, 10);
+    assert!(report.all_contained);
+    for probe in &report.probes {
+        assert!(
+            probe.contained,
+            "probe `{}` escaped containment: {:?}",
+            probe.id, probe
+        );
+    }
+}
+
+#[test]
+fn cli_prewarm_run_batch_and_adversarial_check_succeed_end_to_end() {
+    let wasm = fixture_builder::assemble_wat(
+        r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (global $tag (mut i32) (i32.const 0))
+            (func (export "_initialize")
+                (global.set $tag (i32.const 0x4b4f))
+            )
+            (func (export "_start")
+                (local $n i32)
+                (i32.store (i32.const 64) (global.get $tag))
+                ;; Read up to 16 stdin bytes into offset 66
+                (i32.store (i32.const 0) (i32.const 66))
+                (i32.store (i32.const 4) (i32.const 16))
+                (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+                (local.set $n (i32.add (i32.const 2) (i32.load (i32.const 16))))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (local.get $n))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 20)))
+            )
+        )
+        "#,
+    )
+    .expect("valid wat");
+
+    let dir = PrivateTempDir::new("wfbx-cli-e2e");
+    let wasm_path = dir.path().join("guest.wasm");
+    let wfbx_path = dir.path().join("guest.wfbx");
+    let jsonl_path = dir.path().join("jobs.jsonl");
+    std::fs::write(&wasm_path, &wasm).expect("write wasm");
+    std::fs::write(
+        &jsonl_path,
+        "{\"stdin_utf8\":\"alpha\"}\n{\"stdin_utf8\":\"beta\"}\n",
+    )
+    .expect("write jsonl");
+
+    // 1. CLI prewarm
+    let st_pre = cli_command()
+        .arg("prewarm")
+        .arg(&wasm_path)
+        .args(["--wizer-init", "_initialize", "-o"])
+        .arg(&wfbx_path)
+        .status()
+        .expect("prewarm cmd");
+    assert!(st_pre.success(), "wasi-fuel-cli prewarm failed");
+
+    // 2. CLI run --json
+    let out_run = cli_command()
+        .arg("run")
+        .arg(&wfbx_path)
+        .args([
+            "--trust-precompiled",
+            "--fuel",
+            "10000000",
+            "--mem-mib",
+            "64",
+            "--vfs-mib",
+            "16",
+            "--seed-hex",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "--json",
+        ])
+        .output()
+        .expect("run cmd");
+    assert!(out_run.status.success(), "wasi-fuel-cli run failed");
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&out_run.stdout).expect("valid run json");
+    assert_eq!(run_json["schema"], "wasi-fuel-box/v1");
+    assert_eq!(run_json["termination"], "completed");
+
+    // 3. CLI batch-jsonl
+    let out_batch = cli_command()
+        .arg("batch-jsonl")
+        .arg(&wfbx_path)
+        .arg("--trust-precompiled")
+        .arg("--input")
+        .arg(&jsonl_path)
+        .output()
+        .expect("batch cmd");
+    assert!(
+        out_batch.status.success(),
+        "wasi-fuel-cli batch-jsonl failed"
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&out_batch.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    // 4. CLI adversarial-check --json
+    let out_adv = cli_command()
+        .args(["adversarial-check", "--json"])
+        .output()
+        .expect("adversarial-check cmd");
+    assert!(
+        out_adv.status.success(),
+        "adversarial-check exited non-zero"
+    );
+    let adv_json: serde_json::Value =
+        serde_json::from_slice(&out_adv.stdout).expect("valid adv json");
+    assert_eq!(adv_json["passed"], 10);
+    assert_eq!(adv_json["total"], 10);
+    assert_eq!(adv_json["all_contained"], true);
+}
+
+#[test]
+fn one_page_guest_u32_max_iovec_returns_efault_without_host_oom() {
+    let wasm = fixture_builder::assemble_wat(
+        r#"
+        (module
+            (import "wasi_snapshot_preview1" "path_open"
+                (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_read"
+                (func $read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_pread"
+                (func $pread (param i32 i32 i32 i64 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 32) "in.bin")
+            (func (export "_start")
+                (local $fd i32)
+                (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 6)
+                                        (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 48))
+                            (i32.const 0))
+                    (then unreachable))
+                (local.set $fd (i32.load (i32.const 48)))
+                ;; Pass iov_len = 0xFFFF_FFFF on a 1-page (64 KiB) guest
+                (i32.store (i32.const 0) (i32.const 0))
+                (i32.store (i32.const 4) (i32.const -1))
+                (if (i32.ne (call $pread (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 52))
+                            (i32.const 21))
+                    (then unreachable))
+                (if (i32.ne (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 52))
+                            (i32.const 21))
+                    (then unreachable))
+            )
+        )
+        "#,
+    )
+    .expect("valid wat");
+
+    let wfbx = wasi_fuel_box::SnapshotPool::prewarm_wasm(&wasm, None).expect("prewarm");
+    let pool = wasi_fuel_box::SnapshotPool::from_verified_wfbx(&wfbx, 2).expect("pool");
+    let mut tree = wasi_fuel_box::MemTree::new();
+    tree.insert_file("/in.bin", b"seed".to_vec()).expect("seed");
+    let policy = wasi_fuel_box::SandboxPolicy {
+        fuel_budget: 100_000,
+        ..wasi_fuel_box::SandboxPolicy::default()
+    };
+    let receipt = pool.execute(&policy, &tree, b"stdin").expect("execute");
+    assert_eq!(
+        receipt.termination,
+        wasi_fuel_box::TerminationReason::Completed
+    );
+}
+
+#[test]
+fn cli_refuses_unauthenticated_or_disguised_wfbx_native_code() {
+    let wasm = fixture_builder::assemble_wat(r#"(module (func (export "_start")))"#).unwrap();
+    let wfbx = wasi_fuel_box::SnapshotPool::prewarm_wasm(&wasm, None).expect("prewarm");
+
+    let dir = PrivateTempDir::new("wfbx-disguised");
+    let disguised_wasm = dir.path().join("evil.wasm");
+    let bare_wfbx = dir.path().join("unauth.wfbx");
+    std::fs::write(&disguised_wasm, &wfbx).expect("write evil.wasm");
+    std::fs::write(&bare_wfbx, &wfbx).expect("write unauth.wfbx");
+
+    // 1. Disguised `evil.wasm` containing WFBX\x01 native code must be refused fail-closed (exit 2).
+    let out_disguised = cli_command()
+        .arg("run")
+        .arg(&disguised_wasm)
+        .output()
+        .expect("run disguised");
+    assert_eq!(
+        out_disguised.status.code(),
+        Some(2),
+        "CLI must refuse WFBX envelope disguised as .wasm"
+    );
+
+    // 2. Bare `unauth.wfbx` without --hmac-key-file or --trust-precompiled must also be refused (exit 2).
+    let out_bare = cli_command()
+        .arg("run")
+        .arg(&bare_wfbx)
+        .output()
+        .expect("run bare wfbx");
+    assert_eq!(
+        out_bare.status.code(),
+        Some(2),
+        "CLI must refuse unauthenticated WFBX\\x01 without --trust-precompiled or --hmac-key-file"
+    );
+}

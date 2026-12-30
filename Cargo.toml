@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wasi-fuel-box",
+    "crates/wasi-fuel-cli",
+    "guests/fixture-builder",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88.0"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/wasi-fuel-box"
+
+[workspace.dependencies]
+anyhow = "1.0.97"
+chacha20 = "0.9.1"
+clap = { version = "4.5.32", features = ["derive"] }
+criterion = { version = "0.5.1", default-features = false, features = ["cargo_bench_support"] }
+hex = "0.4.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+tar = { version = "0.4.44", default-features = false }
+wasmtime = "=36.0.25"
+wat = "1.238.0"
+wizer = "10.0.0"
+wasi-fuel-box = { path = "crates/wasi-fuel-box" }
+fixture-builder = { path = "guests/fixture-builder" }

@@ -1,0 +1,28 @@
+[package]
+name = "wasi-fuel-box"
+description = "Capability-isolated deterministic WASI code-execution sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chacha20.workspace = true
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tar.workspace = true
+wasmtime.workspace = true
+wat.workspace = true
+wizer.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+fixture-builder.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "sandbox_pool"
+harness = false

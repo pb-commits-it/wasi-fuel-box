@@ -1,0 +1,287 @@
+//! CoW `MemVfs` overlay engine, incremental path confinement, and capacity accounting.
+
+use std::collections::BTreeMap;
+
+use crate::determinism::{ERRNO_BADF, ERRNO_INVAL, ERRNO_NOTCAPABLE};
+use crate::memvfs::{
+    MemNode, MemTree, VfsQuotaTrap, ERRNO_LOOP, ERRNO_NAMETOOLONG, ERRNO_NOENT, ERRNO_NOTDIR,
+    MAX_VFS_DEPTH, MAX_VFS_NAME_LEN, MAX_VFS_PATH_LEN,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) enum OverlayNode {
+    Dir,
+    File(Vec<u8>),
+    Deleted,
+}
+
+impl OverlayNode {
+    pub(crate) fn cap_bytes(&self) -> usize {
+        match self {
+            Self::File(v) => v.capacity(),
+            Self::Dir | Self::Deleted => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum OpenFd {
+    Dir {
+        path: String,
+    },
+    File {
+        path: String,
+        pos: u64,
+        writable: bool,
+        append: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKind {
+    Dir,
+    File(usize),
+    Symlink,
+}
+
+pub(crate) struct MemVfs {
+    pub(crate) base: MemTree,
+    pub(crate) overlay: BTreeMap<String, OverlayNode>,
+    pub(crate) fds: BTreeMap<i32, OpenFd>,
+    next_fd: i32,
+    pub(crate) overlay_bytes: usize,
+    pub(crate) active_inodes: usize,
+    pub(crate) max_bytes: usize,
+    pub(crate) max_inodes: u32,
+    pub(crate) quota_exceeded: bool,
+}
+
+impl MemVfs {
+    pub(crate) fn new(base: &MemTree, max_bytes: usize, max_inodes: u32) -> Self {
+        let mut fds = BTreeMap::new();
+        fds.insert(
+            3,
+            OpenFd::Dir {
+                path: String::new(),
+            },
+        );
+        Self {
+            active_inodes: base.nodes.len(),
+            base: base.clone(),
+            overlay: BTreeMap::new(),
+            fds,
+            next_fd: 4,
+            overlay_bytes: 0,
+            max_bytes,
+            max_inodes,
+            quota_exceeded: false,
+        }
+    }
+
+    pub(crate) fn resident_file_bytes(&self) -> usize {
+        self.overlay
+            .values()
+            .map(|n| match n {
+                OverlayNode::File(v) => v.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub(crate) fn entry_cost(&self, path: &str) -> usize {
+        self.overlay
+            .get(path)
+            .map_or(0, |n| path.len().saturating_add(n.cap_bytes()))
+    }
+
+    /// Estimate bytes zero-filled, copied, or deallocated by resizing `path` to `new_len`.
+    pub(crate) fn cow_resize_work_bytes(&self, path: &str, new_len: usize) -> usize {
+        let other = self.overlay_bytes.saturating_sub(self.entry_cost(path));
+        if other.saturating_add(path.len()).saturating_add(new_len) > self.max_bytes {
+            return 0;
+        }
+        match self.overlay.get(path) {
+            Some(OverlayNode::File(v)) => {
+                if new_len >= v.len() {
+                    new_len - v.len()
+                } else {
+                    v.capacity().max(new_len)
+                }
+            }
+            _ => new_len,
+        }
+    }
+
+    pub(crate) fn kind_at(&self, path: &str) -> Option<NodeKind> {
+        match self.overlay.get(path) {
+            Some(OverlayNode::Deleted) => None,
+            Some(OverlayNode::Dir) => Some(NodeKind::Dir),
+            Some(OverlayNode::File(b)) => Some(NodeKind::File(b.len())),
+            None => match self.base.nodes.get(path) {
+                Some(MemNode::Dir) => Some(NodeKind::Dir),
+                Some(MemNode::File(b)) => Some(NodeKind::File(b.len())),
+                Some(MemNode::Symlink(_)) => Some(NodeKind::Symlink),
+                None => None,
+            },
+        }
+    }
+
+    pub(crate) fn check_new_inode(&mut self, path: &str) -> Result<bool, VfsQuotaTrap> {
+        let is_new = self.kind_at(path).is_none();
+        if is_new {
+            let desired = (self.active_inodes as u32).saturating_add(1);
+            if desired > self.max_inodes {
+                self.quota_exceeded = true;
+                return Err(VfsQuotaTrap::Inodes {
+                    desired,
+                    max: self.max_inodes,
+                });
+            }
+        }
+        Ok(is_new)
+    }
+
+    pub(crate) fn resolve_confined(&self, dirfd: i32, raw: &str) -> Result<String, i32> {
+        if raw.contains('\0') {
+            return Err(ERRNO_INVAL);
+        }
+        if raw.starts_with('/') {
+            return Err(ERRNO_NOTCAPABLE);
+        }
+        if raw.len() > MAX_VFS_PATH_LEN {
+            return Err(ERRNO_NAMETOOLONG);
+        }
+        let base_dir = match self.fds.get(&dirfd) {
+            Some(OpenFd::Dir { path }) => path.as_str(),
+            Some(OpenFd::File { .. }) => return Err(ERRNO_NOTDIR),
+            None => return Err(ERRNO_BADF),
+        };
+        let mut full = String::with_capacity(base_dir.len() + raw.len() + 1);
+        full.push_str(base_dir);
+        let base_depth = if base_dir.is_empty() {
+            0
+        } else {
+            base_dir.bytes().filter(|&b| b == b'/').count() + 1
+        };
+        let mut checkpoints: Vec<usize> = Vec::with_capacity(16);
+
+        let clean: Vec<&str> = raw
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let mut rel_depth = 0usize;
+        for &seg in &clean {
+            if seg == ".." {
+                rel_depth = rel_depth.checked_sub(1).ok_or(ERRNO_NOTCAPABLE)?;
+            } else {
+                if seg.len() > MAX_VFS_NAME_LEN {
+                    return Err(ERRNO_NAMETOOLONG);
+                }
+                rel_depth += 1;
+                if base_depth + rel_depth > MAX_VFS_DEPTH {
+                    return Err(ERRNO_NAMETOOLONG);
+                }
+            }
+        }
+        for (idx, &seg) in clean.iter().enumerate() {
+            if seg == ".." {
+                let Some(prev_len) = checkpoints.pop() else {
+                    return Err(ERRNO_NOTCAPABLE);
+                };
+                full.truncate(prev_len);
+                continue;
+            }
+            if seg.len() > MAX_VFS_NAME_LEN || base_depth + checkpoints.len() >= MAX_VFS_DEPTH {
+                return Err(ERRNO_NAMETOOLONG);
+            }
+            checkpoints.push(full.len());
+            if !full.is_empty() {
+                full.push('/');
+            }
+            full.push_str(seg);
+            if full.len() > MAX_VFS_PATH_LEN {
+                return Err(ERRNO_NAMETOOLONG);
+            }
+            let is_last = idx + 1 == clean.len();
+            match self.kind_at(&full) {
+                Some(NodeKind::Symlink) => return Err(ERRNO_LOOP),
+                Some(NodeKind::File(_)) if !is_last => return Err(ERRNO_NOTDIR),
+                None if !is_last => return Err(ERRNO_NOENT),
+                _ => {}
+            }
+        }
+        Ok(full)
+    }
+
+    pub(crate) fn ensure_cow_file(
+        &mut self,
+        path: &str,
+        new_len: usize,
+    ) -> Result<(), VfsQuotaTrap> {
+        let is_new_inode = self.kind_at(path).is_none();
+        let old_cost = self.entry_cost(path);
+        let other_bytes = self.overlay_bytes.saturating_sub(old_cost);
+        let min_needed = other_bytes
+            .saturating_add(path.len())
+            .saturating_add(new_len);
+        if min_needed > self.max_bytes {
+            self.quota_exceeded = true;
+            return Err(VfsQuotaTrap::Bytes {
+                desired: min_needed,
+                max: self.max_bytes,
+            });
+        }
+        let max_file_cap = self.max_bytes - other_bytes - path.len();
+
+        if !matches!(self.overlay.get(path), Some(OverlayNode::File(_))) {
+            let mut init = Vec::with_capacity(new_len);
+            if let Some(MemNode::File(b)) = self.base.nodes.get(path) {
+                if !matches!(self.overlay.get(path), Some(OverlayNode::Deleted)) {
+                    let copy_n = b.len().min(new_len);
+                    init.extend_from_slice(&b[..copy_n]);
+                }
+            }
+            init.resize(new_len, 0);
+            let new_cost = path.len().saturating_add(init.capacity());
+            self.overlay
+                .insert(path.to_string(), OverlayNode::File(init));
+            self.overlay_bytes = other_bytes.saturating_add(new_cost);
+            if is_new_inode {
+                self.active_inodes += 1;
+            }
+        } else if let Some(OverlayNode::File(v)) = self.overlay.get_mut(path) {
+            if new_len == 0 {
+                *v = Vec::new();
+            } else if new_len < v.len() {
+                let mut shrunk = Vec::with_capacity(new_len);
+                shrunk.extend_from_slice(&v[..new_len]);
+                *v = shrunk;
+            } else if new_len > v.len() {
+                if new_len > v.capacity() {
+                    let doubled = v.capacity().max(64).saturating_mul(2);
+                    let target_cap = doubled.max(new_len).min(max_file_cap);
+                    v.reserve_exact(target_cap - v.len());
+                }
+                v.resize(new_len, 0);
+            }
+            let new_cost = path.len().saturating_add(v.capacity());
+            self.overlay_bytes = other_bytes.saturating_add(new_cost);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alloc_fd(&mut self, entry: OpenFd) -> i32 {
+        let fd = self.next_fd;
+        self.next_fd = self.next_fd.saturating_add(1);
+        self.fds.insert(fd, entry);
+        fd
+    }
+
+    pub(crate) fn close_fd(&mut self, fd: i32) -> i32 {
+        if fd == 3 || self.fds.remove(&fd).is_some() {
+            0
+        } else {
+            ERRNO_BADF
+        }
+    }
+}

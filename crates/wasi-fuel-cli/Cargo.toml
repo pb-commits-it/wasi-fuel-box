@@ -1,0 +1,20 @@
+[package]
+name = "wasi-fuel-cli"
+description = "CLI runner for the wasi-fuel-box deterministic WASI sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "wasi-fuel-box"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasi-fuel-box.workspace = true
